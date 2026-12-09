@@ -147,3 +147,27 @@ python -B -m examples.mattermost_api.environment cleanup --directory "$PILOT_DIR
 
 The command retains local evidence and downloaded image cache. It does not manage
 other containers, networks or volumes. Do not use it for an existing deployment.
+
+### Live own-post edit and reread
+
+The [edit pilot](../../docs/tasks/mattermost-channel-edit.md) runs the reviewed
+nine-step declaration using the live e2e projection. Supply the original review
+file and a fresh private channel per attempt. The acting ordinary member has
+no posts on the initial page. A second ordinary member has already posted the
+same text as the intended revision. Independent fixture preparation verifies
+the two members, the control post, the channel and the actual release. Keep
+its independent observations in `preflight.json` beside `fixture.json`. The
+runner checks their agreement before opening a browser.
+
+```bash
+python -B -m examples.mattermost_api.channel_edit \
+  --scenario "$REVIEWED_SCENARIO" --fixture "$FIXTURE_DIR/fixture.json" \
+  --output-dir "$PILOT_DIR/edit-run"
+```
+
+The edit example measures the original send and subsequent save in one browser
+session. It requires the same post ID in the editor, the saved response and the
+reopened page. This mapping covers the desktop timeline in a fresh channel
+with one visible own post at hover time and a single plain-text paragraph.
+The external evidence directory retains the exact declaration,
+bound inputs, source digests, native step outcomes and permitted observations.

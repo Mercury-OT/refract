@@ -12,13 +12,14 @@ from refracto_browser import ApiEndpoint, BackgroundWebSocket, BrowserNetworkPol
 class ChannelPageAuth(ports.Authenticator):
     """Reuse one independently verified ordinary member's browser session."""
 
-    def __init__(self, member_id, storage_state):
+    def __init__(self, member_id, storage_state, *, logical_user='owner'):
         self.member_id = member_id
+        self.logical_user = logical_user
         self._state = copy.deepcopy(storage_state)
         self._used = False
 
     def identify(self, user):
-        if user != 'owner':
+        if user != self.logical_user:
             raise ValueError('unknown pilot member')
         return self.member_id
 
@@ -34,7 +35,7 @@ class ChannelPageAuth(ports.Authenticator):
 # Observe one coherent DOM snapshot. The narrow timeline bounds are specific to
 # this small, newly prepared channel. Neither the expected text nor the server
 # response is available to the observer. Keep unreadable rows visible as gaps.
-_READ_CHANNEL = r"""() => {
+_READ_TIMELINE = r"""editObserver => {
     const visible = e => e.checkVisibility({visibilityProperty: true, opacityProperty: true}) &&
         e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0;
     const views = [...document.querySelectorAll('#post-list[role="main"]')].filter(visible);
@@ -57,6 +58,7 @@ _READ_CHANNEL = r"""() => {
     const wrappers = inner[0].children;
     if (wrappers.length === 0 || wrappers.length > 100) return false;
     const posts = {identified: [], anonymous: []};
+    const edit = editObserver?.(visible);
     let grouped = 0;
     let intros = 0;
     function isGroupedActivity(card, text) {
@@ -89,14 +91,25 @@ _READ_CHANNEL = r"""() => {
         }
         if (card.matches('div.Separator.BasicSeparator[data-testid="basicSeparator"]') && !roots.length) continue;
         if (!card.matches('div.post[data-testid="postView"]') || roots.length !== 1 || !visible(card)) return false;
+        const match = /^post_([a-z0-9]{26})$/.exec(card.id);
+        if (edit) {
+            if (!edit.observe(card, match?.[1])) return false;
+            if (card.classList.contains('post--editing')) {
+                // The editor replaces the displayed body. Retain the row ID
+                // without presenting the unsaved draft as a published message.
+                posts.identified.push({id: match[1], fields: {post_id: match[1]}});
+                continue;
+            }
+        }
         const bodies = card.querySelectorAll('[data-testid="post-message-text"]');
         if (bodies.length !== 1 || !visible(bodies[0])) return false;
         if (isGroupedActivity(card, bodies[0])) {
             grouped++;
             continue;
         }
-        const fields = {message: bodies[0].innerText};
-        const match = /^post_([a-z0-9]{26})$/.exec(card.id);
+        const message = edit ? edit.message(bodies[0], match?.[1]) : bodies[0].innerText;
+        if (message === null) return false;
+        const fields = {message};
         if (match && bodies[0].id === 'postMessageText_' + match[1]) {
             fields.post_id = match[1];
             posts.identified.push({id: match[1], fields});
@@ -105,17 +118,20 @@ _READ_CHANNEL = r"""() => {
         }
     }
     if (intros !== 1) return false;
-    return {
+    const result = {
         'channel.view': {anonymous: [{fields: {path: location.pathname, grouped_activity_count: grouped}}]},
         'channel.composer': {anonymous: [{fields: {value: inputs[0].value}}]},
         'channel.posts': posts
     };
+    if (edit && !edit.finish(result)) return false;
+    return result;
 }"""
 
+_READ_CHANNEL = f"() => ({_READ_TIMELINE})(null)"
 
-def read_rendered(page):
+def read_rendered(page, script=_READ_CHANNEL):
     # Wait only for observable loading, never for the expected message or ID.
-    snapshot = page.wait_for_function(_READ_CHANNEL, timeout=8000, polling=100)
+    snapshot = page.wait_for_function(script, timeout=8000, polling=100)
     try:
         return snapshot.json_value()
     finally:
@@ -123,6 +139,9 @@ def read_rendered(page):
 
 
 class ChannelPageUi(ports.UiDriver, ports.StepwiseUiDriver):
+    logical_user = 'owner'
+    snapshot = staticmethod(read_rendered)
+
     def __init__(self, base_url, channel_path):
         origin = urlsplit(base_url)
         if (origin.scheme != 'http' or origin.hostname != '127.0.0.1' or not origin.port
@@ -133,7 +152,7 @@ class ChannelPageUi(ports.UiDriver, ports.StepwiseUiDriver):
         self.posts_url = base_url + '/api/v4/posts'
         self.observations = {}
         self.diagnostic_posts = []
-        self.browser = BrowserSupport(base_url, read_rendered, timeout_ms=30000,
+        self.browser = BrowserSupport(base_url, self.snapshot, timeout_ms=30000,
             network_policy=BrowserNetworkPolicy(
                 api_endpoints=(ApiEndpoint(base_url, '/api/v4', ''),),
                 credential_origins=(base_url,),
@@ -147,7 +166,7 @@ class ChannelPageUi(ports.UiDriver, ports.StepwiseUiDriver):
 
     def open_stepwise(self, session, *, mode, mock_plan=None, mock_queue=None,
                       user=None, session_generation=0, context_id=''):
-        if mode != 'live' or user != 'owner':
+        if mode != 'live' or user != self.logical_user:
             raise ValueError('expected one ordinary live browser member')
         context = self.browser.open(mode, context_options=session, user=user,
                                     session_generation=session_generation, context_id=context_id)
@@ -183,15 +202,23 @@ class ChannelPageUi(ports.UiDriver, ports.StepwiseUiDriver):
                 if not context.closed:
                     inspector.detach()
         else:
-            selector = {
-                ('fill', 'channel.composer'): '#create_post #post_textbox',
-                ('click', 'channel.send_button'): '#create_post button[data-testid="SendMessageButton"]',
-            }[(permit.action, permit.target)]
-            result = self.browser.perform(context, permit, selector=selector)
+            result = self.perform_control(context, permit)
         evidence = result.evidence
+        if evidence.object_selection is not None:
+            selection = evidence.object_selection
+            observation['selection'] = dict(object_id=selection.object_id,
+                                            object_matches=selection.object_matches,
+                                            control_matches=selection.control_matches)
         observation.update(rendered=copy.deepcopy(evidence.rendered), timeline_complete=True,
                            associated_count=len(evidence.traffic))
         return result
+
+    def perform_control(self, context, permit):
+        selector = {
+            ('fill', 'channel.composer'): '#create_post #post_textbox',
+            ('click', 'channel.send_button'): '#create_post button[data-testid="SendMessageButton"]',
+        }[(permit.action, permit.target)]
+        return self.browser.perform(context, permit, selector=selector)
 
     def close_stepwise(self, context):
         self.browser.close(context)
