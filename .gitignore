@@ -24,3 +24,6 @@ build/
 .ruff_cache/
 .coverage
 htmlcov/
+
+# Local execution reports
+.refracto-reports/

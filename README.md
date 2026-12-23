@@ -103,6 +103,10 @@ After installation:
 refracto validate path/to/scenario.yaml
 ```
 
+For explicit execution, Flow commands and the two provisional JSON export
+profiles, see [Run and inspect evidence](docs/report-export.md). The default
+export has the confidentiality of the reviewed source and its dependencies.
+
 ## Repository Layout
 
 ```text

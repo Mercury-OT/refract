@@ -120,6 +120,8 @@ class Scenario:
     inputs: list
     intent: str
     steps: list
+    parameter_origins: dict = field(default_factory=dict, kw_only=True, compare=False, repr=False)
+    source_sha256: str | None = field(default=None, kw_only=True, compare=False, repr=False)
     source_lookup: dict = field(default_factory=dict, kw_only=True, compare=False, repr=False)
     include_dependencies: dict = field(default_factory=dict, kw_only=True, compare=False, repr=False)
     results: dict = field(default_factory=dict, kw_only=True, compare=False, repr=False)

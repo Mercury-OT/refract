@@ -11,9 +11,10 @@ import math
 from uuid import uuid4
 from collections.abc import Callable
 from refracto.ports import RequestAction, RequestSpec
+from refracto.errors import call_external
 from refracto.declaration.loader import load_scenario
 from refracto.declaration.run_values import bind_projection_values, _parse_run_time
-from refracto import grid
+from refracto import grid, inventory
 from refracto.report import RunReport, FlowReport, FlowScenarioReport, BLOCKED
 from refracto.projection import backend as backend_proj
 from refracto.projection import frontend as frontend_proj
@@ -55,18 +56,42 @@ class Adapters:
 _VALID_PROJECTIONS = {"backend", "frontend", "e2e", "contract"}
 
 
+class _GuardedAdapters:
+    """Keep lazy lookup order and guard bundle properties before port calls."""
+
+    def __init__(self, bundle):
+        self._bundle = bundle
+
+    def __getattr__(self, name):
+        return call_external("Adapter lookup", getattr, self._bundle, name)
+
+
+def _execution_copy(value):
+    """Execution evidence can still contain adapter-defined copy hooks."""
+    return call_external("Execution copy", copy.deepcopy, value)
+
+
 def run_scenario(path, adapters, *, projections=("backend", "frontend", "e2e", "contract"),
                  level=None, module=None, poll_config=None, now=None, sleep=None,
                  mock_plan=None, run_time=None, file_config=None):
     _parse_run_time(run_time)
     poll_config = poll_config or PollConfig()
     scenario = load_scenario(path, file_config=file_config)
+    return _run_loaded_scenario(scenario, adapters, projections=projections, level=level, module=module,
+                                poll_config=poll_config, now=now, sleep=sleep, mock_plan=mock_plan,
+                                run_time=run_time)
+
+
+def _run_loaded_scenario(scenario, adapters, *, projections, level=None, module=None, poll_config=None,
+                         now=None, sleep=None, mock_plan=None, run_time=None, capture=None):
+    """Use a single loader snapshot for both ordinary execution and explicit export."""
     report = RunReport(scenario_id=scenario.id,
                        source_lookup=copy.deepcopy(scenario.source_lookup))
 
     unknown = set(projections) - _VALID_PROJECTIONS
     if unknown:
         raise ValueError(f"unknown projection(s): {sorted(unknown)}; valid: {sorted(_VALID_PROJECTIONS)}")
+    adapters = _GuardedAdapters(adapters)
     if adapters.normalizer is None:
         raise ValueError("adapters.normalizer is required (a ResponseNormalizer)")
     needs_ui = any(step.action in ("open", "click", "fill", "press", "hover", "select_file") or step.expect.frontend
@@ -92,6 +117,8 @@ def run_scenario(path, adapters, *, projections=("backend", "frontend", "e2e", "
     # Complete all preparation before any port call. Execution projections own
     # unique values, while one clock base and backend/contract evidence are shared.
     executions = bind_projection_values(scenario, projections, run_time=run_time)
+    if capture is not None:
+        capture(executions)
     report.run_unique_values = {name: copy.deepcopy(bound.run_unique_values)
                                 for name, bound in executions.items()}
     if executions:
@@ -103,7 +130,7 @@ def run_scenario(path, adapters, *, projections=("backend", "frontend", "e2e", "
     provider_recordings = []
     provider_steps = []
     if "backend" in projections:
-        rec = adapters.recorder_factory()
+        rec = call_external("Recorder factory", adapters.recorder_factory)
         d = backend_proj.run(executions["backend"], auth=adapters.auth, api=adapters.api,
                              state=adapters.state, recorder=rec,
                              resolve_request=adapters.resolve_request,
@@ -117,7 +144,7 @@ def run_scenario(path, adapters, *, projections=("backend", "frontend", "e2e", "
                                                  normalizer=adapters.normalizer,
                                                  mock_plan=mock_plan, now=now, sleep=sleep))
     if "e2e" in projections:
-        rec = adapters.recorder_factory()
+        rec = call_external("Recorder factory", adapters.recorder_factory)
         report.domains.append(e2e_proj.run(executions["e2e"], auth=adapters.auth, ui=adapters.ui,
                                             api=adapters.api, resolve_request=adapters.resolve_request,
                                             state=adapters.state, recorder=rec,
@@ -139,14 +166,22 @@ def run_flow(path, adapters, *, projections=("backend", "frontend", "e2e", "cont
     each backend invocation's own frozen inputs and provider evidence.
     """
     from refracto.declaration.flows import load_flow
-    from refracto.flow import FlowExecution
 
     _parse_run_time(run_time)
     declaration = load_flow(path, file_config=file_config)
+    return _run_loaded_flow(declaration, adapters, projections=projections, poll_config=poll_config,
+                            now=now, sleep=sleep, mock_plan=mock_plan, run_time=run_time)
+
+
+def _run_loaded_flow(declaration, adapters, *, projections, poll_config=None, now=None, sleep=None,
+                     mock_plan=None, run_time=None, capture=None):
+    from refracto.flow import FlowExecution
+
     scenario = declaration.scenario
     unknown = set(projections) - _VALID_PROJECTIONS
     if unknown:
         raise ValueError(f"unknown projection(s): {sorted(unknown)}; valid: {sorted(_VALID_PROJECTIONS)}")
+    adapters = _GuardedAdapters(adapters)
     if adapters.normalizer is None:
         raise ValueError("adapters.normalizer is required (a ResponseNormalizer)")
     needs_ui = any(step.action in ("open", "click", "fill", "press", "hover", "select_file") or step.expect.frontend
@@ -158,6 +193,8 @@ def run_flow(path, adapters, *, projections=("backend", "frontend", "e2e", "cont
                          "backend projection and cannot run on its own; add 'backend' to projections")
     poll_config = poll_config or PollConfig()
     executions = bind_projection_values(scenario, projections, run_time=run_time)
+    if capture is not None:
+        capture(executions)
     report = FlowReport(declaration.id, uuid4().hex,
         source_lookup=copy.deepcopy(scenario.source_lookup),
         source_pins=copy.deepcopy(getattr(declaration, "source_pins", declaration.dependencies)),
@@ -186,7 +223,8 @@ def run_flow(path, adapters, *, projections=("backend", "frontend", "e2e", "cont
             run = backend_proj.run if projection == "backend" else e2e_proj.run
             extra = {} if projection == "backend" else {"ui": adapters.ui}
             domain = run(execution, auth=adapters.auth, api=adapters.api, state=adapters.state,
-                recorder=adapters.recorder_factory(), resolve_request=adapters.resolve_request,
+                recorder=call_external("Recorder factory", adapters.recorder_factory),
+                resolve_request=adapters.resolve_request,
                 poll_config=poll_config, object_state=adapters.object_state, **common, **extra)
         boundary.complete(domain, execution)
         boundaries[projection] = boundary
@@ -195,7 +233,7 @@ def run_flow(path, adapters, *, projections=("backend", "frontend", "e2e", "cont
         for node_report, node_domain in zip(report.scenarios, domains[projection]):
             node_report.domains.append(node_domain)
     if "contract" in projections:
-        report.parameter_history["contract"] = copy.deepcopy(report.parameter_history["backend"])
+        report.parameter_history["contract"] = _execution_copy(report.parameter_history["backend"])
         for node_report, outcome, backend_domain in zip(
                 report.scenarios, boundaries["backend"].outcomes, domains["backend"]):
             node_ids = set(outcome.node.step_ids)
@@ -203,16 +241,19 @@ def run_flow(path, adapters, *, projections=("backend", "frontend", "e2e", "cont
             flow_blocks = {item.step_id: tuple(item.blocked_by) for item in executed
                            if item.status == BLOCKED and (outcome.stopped or
                                any(cause.startswith("flow:") for cause in item.blocked_by))}
-            domain = contract_proj.run(copy.deepcopy(outcome.scenario),
-                copy.deepcopy(backend_domain.provider_recordings), adapters.normalizer,
-                execution_steps=copy.deepcopy(executed), flow_blocks=flow_blocks)
+            domain = contract_proj.run(_execution_copy(outcome.scenario),
+                _execution_copy(backend_domain.provider_recordings), adapters.normalizer,
+                execution_steps=_execution_copy(executed), flow_blocks=flow_blocks)
             # Boundary and recorder failures are evidence failures, not authored
             # leaves. Keep them visible without inventing contract provenance.
-            domain.steps.extend(copy.deepcopy(item) for item in outcome.steps if item.step_id not in node_ids)
+            domain.steps.extend(_execution_copy(item) for item in outcome.steps if item.step_id not in node_ids)
             if outcome.stopped and not domain.steps:
-                domain.steps = copy.deepcopy(executed)
-            domain.flow_reads = copy.deepcopy(outcome.reads)
-            domain.flow_writes = copy.deepcopy(outcome.writes)
+                domain.steps = _execution_copy(executed)
+                # A stopped, response-free node can retain the blocked leaves
+                # for explanation, but not their backend-only obligations.
+                inventory.attach(domain, outcome.scenario)
+            domain.flow_reads = _execution_copy(outcome.reads)
+            domain.flow_writes = _execution_copy(outcome.writes)
             domain.flow_after_failures = list(backend_domain.flow_after_failures)
             node_report.domains.append(domain)
     return report

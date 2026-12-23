@@ -2,9 +2,10 @@
 from dataclasses import dataclass, field
 
 from refracto.ports import UserSession
+from refracto.errors import call_external, CoreError
 
 
-class SessionError(ValueError):
+class SessionError(CoreError):
     """Safe, value-free authentication protocol diagnostic."""
 
 
@@ -29,31 +30,31 @@ class SessionManager:
         users = self.scenario.users
         if (type(users) is not list or any(type(u) is not str or not u.strip() for u in users)
                 or len(set(users)) != len(users)):
-            raise SessionError("invalid declared users")
+            raise SessionError.fixed("invalid declared users")
         for step in self.scenario.steps:
             if ((step.user is not None and type(step.user) is not str)
                     or (step.session is not None and (type(step.session) is not str or step.session != "new"))):
-                raise SessionError("invalid step user or session policy")
+                raise SessionError.fixed("invalid step user or session policy")
             user = self.scenario.selected_user(step)
             if ((not users and (step.user is not None or step.session is not None))
                     or (users and user not in users)
                     or (len(users) > 1 and step.user is None)
                     or (user == "anonymous" and step.session is not None)):
-                raise SessionError("invalid step user or session policy")
+                raise SessionError.fixed("invalid step user or session policy")
         named_users = [user for user in users if user != "anonymous"]
-        if named_users and (not callable(getattr(self.auth, "identify", None))
-                      or not callable(getattr(self.auth, "session", None))):
-            raise SessionError("Authenticator with fixed user identity is required")
+        if named_users and (not callable(call_external("Authenticator", getattr, self.auth, "identify", None))
+                      or not callable(call_external("Authenticator", getattr, self.auth, "session", None))):
+            raise SessionError.fixed("Authenticator with fixed user identity is required")
         principals = {}
         for user in named_users:
             try:
                 principal = self.auth.identify(user)
             except Exception:
-                raise SessionError("Authenticator could not identify a declared user") from None
+                raise SessionError.fixed("Authenticator could not identify a declared user") from None
             if type(principal) is not str or not principal.strip():
-                raise SessionError("Authenticator returned an invalid principal identity")
+                raise SessionError.fixed("Authenticator returned an invalid principal identity")
             if principal in principals.values():
-                raise SessionError("declared users must identify distinct accounts")
+                raise SessionError.fixed("declared users must identify distinct accounts")
             principals[user] = principal
         self._principals = principals
         self._ready = True
@@ -63,15 +64,15 @@ class SessionManager:
 
     def acquire(self, user, *, new=False):
         if not self._ready:
-            raise SessionError("authentication preflight has not completed")
+            raise SessionError.fixed("authentication preflight has not completed")
         if user is None:
             if (self.scenario.users and "anonymous" not in self.scenario.users) or new:
-                raise SessionError("anonymous authentication cannot replace a session")
+                raise SessionError.fixed("anonymous authentication cannot replace a session")
             return SessionLease(None, 0, None)
         if user not in self._principals:
-            raise SessionError("undeclared user")
+            raise SessionError.fixed("undeclared user")
         if user in self._unavailable and not new:
-            raise SessionError("the user's authentication is unavailable; explicit session replacement is required")
+            raise SessionError.fixed("the user's authentication is unavailable; explicit session replacement is required")
         previous = self._current.get(user)
         if previous is not None and not new:
             return previous
@@ -81,17 +82,17 @@ class SessionManager:
         try:
             acquired = self.auth.session(user)
         except Exception:
-            raise SessionError("Authenticator could not acquire the requested session") from None
+            raise SessionError.fixed("Authenticator could not acquire the requested session") from None
         if not isinstance(acquired, UserSession):
-            raise SessionError("Authenticator must return UserSession")
+            raise SessionError.fixed("Authenticator must return UserSession")
         if (type(acquired.principal_id) is not str
                 or acquired.principal_id != self._principals[user]):
-            raise SessionError("authentication changed the declared account")
+            raise SessionError.fixed("authentication changed the declared account")
         identity = acquired.authentication_id
         if type(identity) is not str or not identity.strip():
-            raise SessionError("Authenticator returned an invalid authentication identity")
+            raise SessionError.fixed("Authenticator returned an invalid authentication identity")
         if identity in self._authentication_ids:
-            raise SessionError("Authenticator reused an authentication identity")
+            raise SessionError.fixed("Authenticator reused an authentication identity")
         self._authentication_ids.add(identity)
         lease = SessionLease(user, 1 if previous is None else previous.generation + 1,
                              acquired.credentials)

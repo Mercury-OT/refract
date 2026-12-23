@@ -1747,6 +1747,26 @@ must not guess identity from names, row order, or response order.
 
 ## Reports and sensitive data
 
+Use the [explicit execution and export commands](docs/report-export.md)
+for a provisional JSON document. The declaration is captured before runtime
+binding. Only a per-invocation local opt-in and a trusted field classification
+together permit selected scalar values. Sensitive metadata alone does not
+make arbitrary Python serialization safe.
+
+`StepResult.declared_checks` lists the checks in scope for this projection,
+including checks on a blocked or errored step. Each location contains a
+qualified step ID, observation point, zero-based position within that point
+and check name. Two assertions with the same name keep distinct positions.
+Out-of-scope observations and synthetic failures add no obligations.
+
+`CheckResult.declarations` links a retained observation to its declaration
+or group. For example, two HTTP attempts can each have a header result
+for one declared header check, with `attempt_index` 0 and 1. Only existing
+terminal response results are retained. A contract diff is a group result.
+It does not assign individual verdicts to the linked checks. Missing links
+do not imply success, failure or an independent observation. These provisional
+links carry no values and do not affect status, equality or default repr.
+
 `StepResult.resolved_bindings` remains a diagnostic view even though YAML no
 longer declares `bind`. It is filled after complete resolution, retained after
 later failure/error, and empty on resolution failure or blocked steps. It does

@@ -6,6 +6,8 @@ at the call site. Object observation separately enforces its read deadline.
 import time
 from dataclasses import dataclass
 
+from refracto.errors import CoreError, _failure
+
 FAIL = "FAIL"
 SKIP = "SKIP"
 
@@ -31,20 +33,31 @@ class WaitResult:
     skipped: bool = False
 
 
+def _timing(operation, callback, *args):
+    # Preserve the low-level TimeoutError contract for nested waiting without
+    # mistaking an injected clock failure for expiry of the current budget.
+    try:
+        return callback(*args)
+    except WaitTimeout:
+        raise TimeoutError("poll callback raised an independent wait timeout") from None
+    except Exception as exc:
+        raise CoreError.fixed(_failure(operation, exc)) from None
+
+
 def _poll_once_window(fn, timeout, interval, now, sleep):
     try:
-        start = now()
+        start = _timing("Poll clock", now)
         while True:
             done, value = fn()
             if done:
                 return True, value
-            if now() - start >= timeout:
+            if _timing("Poll clock", now) - start >= timeout:
                 return False, value
-            sleep(interval)
-    except WaitTimeout as exc:
+            _timing("Poll wait", sleep, interval)
+    except WaitTimeout:
         # A callback may itself invoke wait_until. Its budget belongs to that
         # invocation, not this window, and must remain an execution failure.
-        raise TimeoutError("poll callback raised an independent wait timeout") from exc
+        raise TimeoutError("poll callback raised an independent wait timeout") from None
 
 
 def wait_until(fn, timeout, interval=0.5, on_timeout=FAIL, now=None, sleep=None):

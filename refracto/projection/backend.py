@@ -11,9 +11,11 @@ import time
 from refracto import asyncwait, ports, object_state as object_observation
 from refracto import headers as header_ops
 from refracto import files as file_ops
+from refracto.inventory import attach
 from refracto.query import wire_query, require_wire_query, request_path
 from refracto.normalization import normalize_response
-from refracto.errors import safe_action_failure
+from refracto.errors import call_external, call_method, diagnostic, CoreError, CoreTypeError
+from refracto.errors import call_external as _call_action_port
 from refracto.state_evidence import require_trace_id, validate_state_facts
 from refracto.declaration import binding, object_state as object_state_declaration
 from refracto.declaration.run_values import ensure_bound_run_values
@@ -22,43 +24,12 @@ from refracto.declaration import collections
 from refracto.declaration import http_status
 from refracto.declaration import field_comparison
 from refracto.declaration import numeric_comparison
-from refracto.report import CheckResult, DomainResult, StepResult, ResponseOrigin, PASSED, FAILED, SKIPPED, BLOCKED, ERROR
+from refracto.report import ScalarDifference, CheckResult, DomainResult, StepResult, ResponseOrigin, PASSED, FAILED, SKIPPED, BLOCKED, ERROR
 from refracto.projection.continuation import FlowState
 from refracto.projection.sessions import SessionManager
-from refracto.projection.recording import ProtectedRecorder, _evidence_equal
+from refracto.projection.recording import ProtectedRecorder, _evidence_equal, _same_recording
 
 _NO_SESSION = object()
-
-# Only these fixed names may enter action-error diagnostics. Custom exception
-# names, like messages, can contain operation data; report an approved base.
-_ACTION_ERROR_CATEGORIES = {
-    ArithmeticError: "ArithmeticError", AssertionError: "AssertionError",
-    AttributeError: "AttributeError", ConnectionError: "ConnectionError",
-    FileNotFoundError: "FileNotFoundError", ImportError: "ImportError",
-    IndexError: "IndexError", KeyError: "KeyError", LookupError: "LookupError",
-    MemoryError: "MemoryError", NameError: "NameError",
-    NotImplementedError: "NotImplementedError", OSError: "OSError",
-    PermissionError: "PermissionError", RuntimeError: "RuntimeError",
-    SyntaxError: "SyntaxError", TimeoutError: "TimeoutError",
-    TypeError: "TypeError", ValueError: "ValueError", Exception: "Exception",
-}
-
-
-def _call_action_port(operation, callback, *args, **kwargs):
-    """Action inputs are sensitive; do not retain an adapter's exception text."""
-    try:
-        return callback(*args, **kwargs)
-    except Exception as exc:
-        safe = safe_action_failure(exc)
-        if safe is not None:
-            category, cleanup_failed = safe
-            if cleanup_failed:
-                category += "; cleanup_failed"
-        else:
-            category = next((_ACTION_ERROR_CATEGORIES[base] for base in type(exc).__mro__
-                             if base in _ACTION_ERROR_CATEGORIES), "Exception")
-        raise ValueError(f"{operation} failed ({category})") from None
-
 
 def gen_traceparent() -> str:
     return f"00-{secrets.token_hex(16)}-{secrets.token_hex(8)}-01"
@@ -78,7 +49,7 @@ def _eval_response(assertion, norm, bound_values=None, inputs=None, *, observed_
         if assertion.check == "header_equals":
             expected, error = values.resolve(assertion.params["value"], bound_values=bound_values, inputs=inputs)
             if error is not None:
-                raise ValueError("response header reference is unavailable")
+                raise CoreError.fixed("response header reference is unavailable")
         ok, detail = header_ops.evaluate(assertion.check, assertion.params["header"], expected, observed_headers)
         return CheckResult("response", assertion.check, ok, detail)
     if assertion.check in http_status.CHECKS:
@@ -123,8 +94,9 @@ def _eval_response(assertion, norm, bound_values=None, inputs=None, *, observed_
             assertion.params["value"], bound_values=bound_values, inputs=inputs)
         if ref_error is not None:
             return CheckResult("response", assertion.check, False, ref_error)
-        ok, detail = field_comparison.evaluate(assertion.check, norm.fields, field, expected)
-        return CheckResult("response", assertion.check, ok, detail)
+        ok, detail, difference = field_comparison.compare(assertion.check, norm.fields, field, expected)
+        return CheckResult("response", assertion.check, ok, detail,
+                           scalar_difference=ScalarDifference(field, *difference) if difference else None)
     return CheckResult("response", assertion.check, False, "unknown response check")
 
 
@@ -205,7 +177,7 @@ def assert_backend_state_for(step, state, trace_id, *, state_timeout=30, interva
 
     # Poll on the full backend-state predicate, not merely on span-name presence.
     def _poll():
-        facts = validate_state_facts(state.observe(trace_id), trace_id)
+        facts = validate_state_facts(call_method("StateProbe", state, "observe", trace_id), trace_id)
         ok = all(_eval_span(a, facts, bound_values, inputs).ok for a in span_assertions)
         return (ok, facts)
 
@@ -215,7 +187,7 @@ def assert_backend_state_for(step, state, trace_id, *, state_timeout=30, interva
     except asyncwait.WaitTimeout:
         # On timeout, report the specific failing assertions against the most
         # recent observation rather than a generic timeout marker.
-        facts = validate_state_facts(state.observe(trace_id), trace_id)
+        facts = validate_state_facts(call_method("StateProbe", state, "observe", trace_id), trace_id)
         for a in span_assertions:
             checks.append(_eval_span(a, facts, bound_values, inputs))
     else:
@@ -251,47 +223,63 @@ def _check_option_b(step, template, spec):
     mapping remains an adapter-conformance concern, not a core concern.
     """
     if type(spec) is not ports.RequestSpec:
-        raise TypeError("resolver must return RequestSpec")
+        raise CoreTypeError.fixed("resolver must return RequestSpec")
     request_path(spec.path, {})
     require_wire_query(spec.query)
     if header_ops.business_headers(template.headers or {}) != header_ops.business_headers(spec.headers):
-        raise ValueError("resolver changed declared business headers")
+        raise CoreError.fixed("resolver changed declared business headers")
     if wire_query(template.query or {}) != spec.query:
-        raise ValueError("resolver changed declared query; transport mapping must not invent values")
+        raise CoreError.fixed("resolver changed declared query; transport mapping must not invent values")
     if not file_ops.same_files(spec.files, template.files):
-        raise ValueError("resolver changed declared upload files")
+        raise CoreError.fixed("resolver changed declared upload files")
     if type(spec.method) is not str or step.request.method.upper() != spec.method.upper():
-        raise ValueError("resolver changed declared method")
+        raise CoreError.fixed("resolver changed declared method")
     # None and an empty mapping retain their established absent-body equivalence;
     # other falsy values must keep their actual types through ownership checks.
     declared_body = {} if template.body is None else template.body
     actual_body = {} if spec.body is None else spec.body
     if not values.equal(declared_body, actual_body):
-        raise ValueError(
+        raise CoreError.fixed(
             "resolver changed declared business body; transport mapping must not invent values")
 
 
-def _send_verified(api, spec, session, *, sensitive_headers=False):
-    """Preserve the outbound request before handing a copy to the driver."""
-    expected = copy.deepcopy(spec)
-    response = header_ops.call_port("ApiDriver", api.send, copy.deepcopy(expected), session,
-        sensitive=bool(expected.headers) or sensitive_headers or expected.files is not None)
+def _require_api_pairing(response, expected, request_trace):
     if type(response) is not ports.RecordedResponse or type(response.request) is not ports.RequestSpec:
-        raise TypeError("ApiDriver.send must return RecordedResponse with RequestSpec")
+        raise CoreTypeError.fixed("ApiDriver.send must return RecordedResponse with RequestSpec")
     if not all(_evidence_equal(getattr(response.request, field.name), getattr(expected, field.name))
                for field in dataclasses.fields(ports.RequestSpec)):
-        raise ValueError("API request/response pairing mismatch")
+        raise CoreError.fixed("API request/response pairing mismatch")
     _require_live_response(response)
-    protected = copy.deepcopy(response)
+    if response.trace_id is not None and (
+            type(response.trace_id) is not str or response.trace_id != request_trace):
+        raise CoreError.fixed("API response trace mismatch")
+
+
+def _send_verified(api, spec, session, lease, projection):
+    """Preserve the outbound request before handing a copy to the driver."""
+    expected = copy.deepcopy(spec)
     request_trace = expected.traceparent.split("-")[1]
-    if protected.trace_id is not None and (
-            type(protected.trace_id) is not str or protected.trace_id != request_trace):
-        raise ValueError("API response trace mismatch")
+    response = call_method("API request", api, "send", copy.deepcopy(expected), session)
+    _require_api_pairing(response, expected, request_trace)
+    protected = copy.deepcopy(response)
+    if not _same_recording(protected, response):
+        raise CoreError.fixed("API response changed during copy")
+    # A copy hook can change both records. Check against the independent
+    # request again before assigning session or local e2e correlation data.
+    _require_api_pairing(protected, expected, request_trace)
+    if lease is not None:
+        protected.user = lease.user
+        protected.session_generation = lease.generation
+    if projection == "e2e":
+        # A local API action shares the browser's identity namespace. This trace
+        # identifies the request for observation; it cannot prove server participation.
+        protected.trace_id = request_trace
+        protected.request_id = secrets.token_hex(16)
     return protected
 
 
 def _run_poll_step(step, template, spec, api, session, recorder, normalizer, state,
-                    poll_config, now, sleep, bound_values=None, inputs=None):
+                    poll_config, now, sleep, bound_values=None, inputs=None, *, lease=None, projection="backend"):
     """Poll a step until its response assertions pass.
 
     The stop condition is response-only. Once the step becomes ready, evaluate
@@ -307,7 +295,7 @@ def _run_poll_step(step, template, spec, api, session, recorder, normalizer, sta
         # Each attempt gets its own RequestSpec instance so earlier recordings
         # keep their original trace identity.
         attempt_spec = dataclasses.replace(copy.deepcopy(spec), traceparent=traceparent)
-        resp = _send_verified(api, attempt_spec, session, sensitive_headers=header_ops.declared(step))
+        resp = _send_verified(api, attempt_spec, session, lease, projection)
 
         resp.step_id = step.id
         resp.attempt_index = attempts["n"]
@@ -323,6 +311,9 @@ def _run_poll_step(step, template, spec, api, session, recorder, normalizer, sta
             response_checks = [_eval_response(a, norm, bound_values, inputs, observed_status=observed_status,
                                               observed_headers=observed_headers)
                                for a in step.expect.response]
+            # Only request history and the last retained response survive a poll.
+            for check in request_checks + response_checks:
+                check.attempt_index = resp.attempt_index
             request_history.extend(request_checks)
             ok = all(c.ok for c in response_checks)
         except Exception:
@@ -381,6 +372,7 @@ def _run_poll_step(step, template, spec, api, session, recorder, normalizer, sta
         bound_values=bound_values, inputs=inputs)
     for c in state_checks:
         c.step = step.id
+        c.attempt_index = winning_resp.attempt_index
 
     status = FAILED if any(not c.ok for c in response_checks + state_checks) else PASSED
     return StepResult(step.id, status, checks=response_checks + state_checks,
@@ -389,15 +381,15 @@ def _run_poll_step(step, template, spec, api, session, recorder, normalizer, sta
 
 
 def _run_step(step, template, spec, api, session, recorder, normalizer, state,
-              poll_config, now, sleep, bound_values=None, inputs=None):
+              poll_config, now, sleep, bound_values=None, inputs=None, *, lease=None, projection="backend"):
     """Send one step request and evaluate its expectation set."""
     if step.poll is not None:
         return _run_poll_step(step, template, spec, api, session, recorder,
                                normalizer, state, poll_config, now, sleep,
-                               bound_values, inputs)
+                               bound_values, inputs, lease=lease, projection=projection)
 
     spec.traceparent = gen_traceparent()
-    resp = _send_verified(api, spec, session, sensitive_headers=header_ops.declared(step))
+    resp = _send_verified(api, spec, session, lease, projection)
 
     # Record the step identity and the three path identities used by the run.
     resp.step_id = step.id
@@ -458,7 +450,7 @@ def _request_header_checks(spec, response):
 def _require_live_response(response):
     """Never promote an explicitly marked fixture into live provider evidence."""
     if response.mock_fixture_id is not None:
-        raise ValueError("live API response cannot contain a mock fixture marker")
+        raise CoreError.fixed("live API response cannot contain a mock fixture marker")
 
 
 def execute_api_step(scenario, step, *, api, state, recorder, resolve_request,
@@ -467,37 +459,26 @@ def execute_api_step(scenario, step, *, api, state, recorder, resolve_request,
                      object_state=None, projection="backend"):
     """Execute a prepared explicit request (also reused by the e2e loop)."""
     if step.action == "request" and step.expect.frontend:
-        raise ValueError("direct API action with UI assertions is not supported")
+        raise CoreError.fixed("direct API action with UI assertions is not supported")
     file_ops.preflight(scenario, api, api_requests_only=projection != "backend")
     if step.request is not None and step.request.files is not None:
         if (step.poll is not None or not (
                 step.action == "request" and not step.request_asserted
                 or projection == "backend" and step.action == "click" and step.request_asserted)):
-            raise ValueError("uploads require an explicit API action or projected click request")
+            raise CoreError.fixed("uploads require an explicit API action or projected click request")
         file_ops.require_files(step.request.files)
         file_ops.require_text_body(step.request.body, step.request.files)
-        capability = getattr(api, "supports_file_upload", None)
+        capability = call_external("API file upload capability", getattr, api, "supports_file_upload", None)
         if not callable(capability) or _call_action_port("API file upload capability", capability) is not True:
-            raise ValueError("API file upload capability not supported")
+            raise CoreError.fixed("API file upload capability not supported")
     if session is _NO_SESSION:
         manager = SessionManager(scenario, auth)
         manager.preflight()
         session_lease = manager.acquire(scenario.effective_user(step), new=step.session == "new")
         session = session_lease.credentials
-    if session_lease is not None:
-        original_api = api
-
-        class AttributedApi:
-            def send(self, spec, credentials):
-                response = copy.deepcopy(original_api.send(spec, credentials))
-                response.user = session_lease.user
-                response.session_generation = session_lease.generation
-                return response
-
-        api = AttributedApi()
     template = step.request
     if template is None:
-        raise ValueError("request action has no request")
+        raise CoreError.fixed("request action has no request")
     # Supply only operation data, with no shared containers or expectations.
     # Keep the prepared request separate for the ownership check below.
     action = ports.RequestAction(
@@ -508,7 +489,7 @@ def execute_api_step(scenario, step, *, api, state, recorder, resolve_request,
     )
     spec = _call_action_port("Request resolver", resolve_request, action)
     if type(spec) is not ports.RequestSpec:
-        raise TypeError("resolver must return RequestSpec")
+        raise CoreTypeError.fixed("resolver must return RequestSpec")
     file_ops.require_files(spec.files)
     # The resolver can retain its result or alias the supplied action containers.
     # Own it first, then validate the actual snapshot that will be executed.
@@ -516,7 +497,8 @@ def execute_api_step(scenario, step, *, api, state, recorder, resolve_request,
     spec = copy.deepcopy(spec)
     _check_option_b(step, template, spec)
     result, norm = _run_step(step, template, spec, api, session, recorder, normalizer,
-                            state, poll_config, now, sleep, bound_values, scenario.inputs)
+                            state, poll_config, now, sleep, bound_values, scenario.inputs,
+                            lease=session_lease, projection=projection)
     terminal = (result.status != SKIPPED and not (
         result.response_origin is not None and result.response_origin.timed_out))
     if terminal:
@@ -539,6 +521,9 @@ def apply_object_observation(result, step, probe, *, projection, user,
             session_generation=session_generation, observations=result.state_observations,
             bound_values=bound_values, inputs=inputs, poll_result=result.object_poll,
             now=now, sleep=sleep)
+        if step.poll is not None:
+            for check in checks:
+                check.attempt_index = result.attempts - 1
         result.checks.extend(checks)
         result.skipped.extend(skipped)
         if result.object_poll is not None and result.object_poll.outcome == "timeout":
@@ -549,7 +534,7 @@ def apply_object_observation(result, step, probe, *, projection, user,
         elif result.checks and result.status == "COMPLETED":
             result.status = PASSED
     except object_observation.ObservationError as exc:
-        result.status, result.detail = ERROR, str(exc)
+        result.status, result.detail = ERROR, diagnostic(exc, "Object observation")
 
 
 def run(scenario, *, auth, api, state, recorder, resolve_request, normalizer,
@@ -575,7 +560,7 @@ def run(scenario, *, auth, api, state, recorder, resolve_request, normalizer,
                 object_state_declaration.require_poll(step)
             sessions.preflight()
         except Exception as exc:
-            unsupported = str(exc)
+            unsupported = diagnostic(exc, "Backend preflight")
     for step in scenario.steps:
         user = scenario.effective_user(step)
         flow_blocked = None
@@ -600,13 +585,13 @@ def run(scenario, *, auth, api, state, recorder, resolve_request, normalizer,
         lease = None
         try:
             if unsupported:
-                raise ValueError(unsupported)
+                raise CoreError.fixed(unsupported)
             if step.action == "wait":
                 _, bound_values = binding.prepare_step(step, scenario, prior_norms)
                 prepared_ok = True
                 resolved_bindings = dict(bound_values)
                 lease = sessions.acquire(user, new=step.session == "new")
-                (sleep or time.sleep)(step.duration / 1000)
+                call_external("Wait", sleep or time.sleep, step.duration / 1000)
                 sr = StepResult(step.id, "COMPLETED", not_checked=(
                     ["UI checks are outside backend projection"] if step.expect.frontend else []),
                     user=user, session_generation=lease.generation)
@@ -634,11 +619,12 @@ def run(scenario, *, auth, api, state, recorder, resolve_request, normalizer,
             if step.object_id is not None:
                 sr.not_checked.append("object_id selection is outside backend projection")
         except binding.DependencyUnavailable as exc:
-            sr = (StepResult(step.id, ERROR, detail=str(exc)) if prepared_ok else
-                  StepResult(step.id, BLOCKED, detail=str(exc), blocked_by=exc.sources))
+            sr = (StepResult(step.id, BLOCKED, detail=binding.dependency_detail(exc),
+                             blocked_by=exc.sources) if not prepared_ok and binding.is_dependency(exc)
+                  else StepResult(step.id, ERROR, detail=diagnostic(exc, "Backend step")))
             norm = None
         except Exception as exc:
-            sr = StepResult(step.id, ERROR, detail=str(exc))
+            sr = StepResult(step.id, ERROR, detail=diagnostic(exc, "Backend step"))
             norm = None
         sr.resolved_bindings = resolved_bindings
         sr.user = user
@@ -651,9 +637,9 @@ def run(scenario, *, auth, api, state, recorder, resolve_request, normalizer,
     try:
         recordings = recorder.responses()
     except Exception as exc:
-        step_results.append(StepResult("_recorder", ERROR, detail=str(exc)))
+        step_results.append(StepResult("_recorder", ERROR, detail=diagnostic(exc, "Recorder")))
         recordings = []
     if flow_execution is not None:
         flow_execution.finish(step_results, prior_norms)
-    return DomainResult(projection="backend", steps=step_results,
-                        provider_recordings=recordings)
+    domain = DomainResult(projection="backend", steps=step_results, provider_recordings=recordings)
+    return attach(domain, scenario)

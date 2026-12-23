@@ -1,5 +1,7 @@
 """Shared strict rules for declared and captured HTTP status values."""
 
+from refracto.errors import CoreError
+
 CHECKS = frozenset({"status_equals", "status_in"})
 
 
@@ -10,7 +12,7 @@ def valid(value):
 def require_observed(value):
     if not valid(value):
         # An adapter value may be arbitrary or sensitive: never interpolate it.
-        raise ValueError("HTTP status evidence is missing or invalid")
+        raise CoreError.fixed("HTTP status evidence is missing or invalid")
     return value
 
 

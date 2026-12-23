@@ -27,7 +27,9 @@ from refracto.declaration import object_state
 from refracto.declaration.collections import is_scalar, resolve_matching
 from refracto.query import wire_query, request_path
 from refracto import headers as header_ops
+from refracto.errors import CoreError, call_external, diagnostic
 
+_BINDING_ORIGIN = object()
 _PLACEHOLDER_RE = re.compile(r"\{([^}]+)\}")
 
 
@@ -36,6 +38,14 @@ class DependencyUnavailable(Exception):
     def __init__(self, message, sources):
         super().__init__(message)
         self.sources = list(dict.fromkeys(sources))
+
+    @classmethod
+    def _from_core(cls, message, sources):
+        """Only reviewed resolution sites may publish blocker identities."""
+        error = cls(message, sources)
+        error._binding_origin = _BINDING_ORIGIN
+        error._binding_detail = message
+        return error
 
 
 class MissingDependency(DependencyUnavailable, KeyError):
@@ -46,12 +56,25 @@ class InvalidDependency(DependencyUnavailable, ValueError):
     pass
 
 
+def is_dependency(error):
+    """A normal constructor call by an adapter does not establish provenance."""
+    return ((type(error) is MissingDependency or type(error) is InvalidDependency)
+            and getattr(error, "_binding_origin", None) is _BINDING_ORIGIN
+            and type(getattr(error, "_binding_detail", None)) is str)
+
+
+def dependency_detail(error):
+    if not is_dependency(error):
+        raise ValueError("expected a core binding failure")
+    return error._binding_detail
+
+
 def _require_data(value):
     """Mirror the loader's finite JSON-like domain without printing values."""
     try:
         field_comparison.require_data(value)
     except (ValueError, RecursionError):
-        raise ValueError("resolved action value requires finite JSON-like data") from None
+        raise CoreError.fixed("resolved action value requires finite JSON-like data") from None
 
 
 def _sources(node, inputs, by_key, active=None, _memo=None, flow_sources=None):
@@ -85,6 +108,23 @@ def _sources(node, inputs, by_key, active=None, _memo=None, flow_sources=None):
                              for source in _sources(item, inputs, by_key, active, memo, flow_sources)))
 
 
+def _read_field(norm, name):
+    """Read one external property and its mapping under the same guard."""
+    fields = norm.fields
+    if not isinstance(fields, dict) or any(type(key) is not str for key in fields):
+        return None
+    return (True, fields[name]) if name in fields else (False, None)
+
+
+def _copy_field(value):
+    """Return an owned non-null value or signal a genuine data-domain failure."""
+    try:
+        field_comparison.require_data(value)
+    except (CoreError, RecursionError):
+        return None
+    return copy.deepcopy(value)
+
+
 def resolve_bindings(step, prior_norms, *, inputs=None, flow_sources=None):
     """Return `{placeholder: value}` for every declared binding.
 
@@ -97,30 +137,37 @@ def resolve_bindings(step, prior_norms, *, inputs=None, flow_sources=None):
     input_values = {item.kind: item.value for item in inputs or []}
     for binding in step.bind:
         if binding.from_step not in prior_norms:
-            raise MissingDependency(
+            raise MissingDependency._from_core(
                 f"binding '{binding.placeholder}' refers to unknown prior step "
                 f"'{binding.from_step}'", [binding.from_step]
             )
-        norm = prior_norms[binding.from_step]
-        if not isinstance(norm.fields, dict) or any(type(key) is not str for key in norm.fields):
-            raise ValueError("normalized response fields must be a string-keyed mapping")
-        if binding.field not in norm.fields:
-            raise MissingDependency(
+        # A callback can itself resolve a different step. Its exceptions,
+        # including genuine dependency errors, cannot name this step's blockers.
+        field = call_external("Response binding", _read_field,
+                              prior_norms[binding.from_step], binding.field)
+        if field is None:
+            raise CoreError.fixed("normalized response fields must be a string-keyed mapping")
+        present, value = field
+        if not present:
+            raise MissingDependency._from_core(
                 f"binding '{binding.placeholder}' refers to field "
                 f"'{binding.field}' not present in step '{binding.from_step}' "
                 f"response", [binding.from_step]
             )
-        value = norm.fields[binding.field]
         if binding.key is not None:
             if type(value) is not dict or any(type(key) is not str for key in value):
-                raise InvalidDependency("response dictionary selection requires a string-keyed dictionary", [binding.from_step])
+                raise InvalidDependency._from_core(
+                    "response dictionary selection requires a string-keyed dictionary", [binding.from_step])
             if binding.key not in value:
-                raise MissingDependency("response dictionary selection key is missing", [binding.from_step])
+                raise MissingDependency._from_core(
+                    "response dictionary selection key is missing", [binding.from_step])
             value = value[binding.key]
         elif binding.matching is not None:
             if (type(value) is not list or any(type(member) is not dict
                     or any(type(key) is not str for key in member) for member in value)):
-                raise InvalidDependency("response collection selection requires a list of string-keyed dictionaries", [binding.from_step])
+                raise InvalidDependency._from_core(
+                    "response collection selection requires a list of string-keyed dictionaries",
+                    [binding.from_step])
             predicates = {}
             for key, declared in binding.matching.items():
                 predicate_sources = _sources(declared, input_values, source_by_key, flow_sources=flow_sources)
@@ -128,31 +175,34 @@ def resolve_bindings(step, prior_norms, *, inputs=None, flow_sources=None):
                 if isinstance(error, value_ops.ConcatOperandError):
                     predicate_sources = _sources(error.operand, input_values, source_by_key, flow_sources=flow_sources)
                 if error is not None or not is_scalar(expected):
-                    raise InvalidDependency("response collection predicate is unavailable or not a finite scalar",
-                                            predicate_sources or [binding.from_step])
+                    raise InvalidDependency._from_core(
+                        "response collection predicate is unavailable or not a finite scalar",
+                        predicate_sources or [binding.from_step])
                 predicates[key] = expected
             matches = [member for member in value if all(
                 key in member and value_ops.equal(member[key], expected)
                 for key, expected in predicates.items())]
             if len(matches) != 1:
-                raise InvalidDependency("response collection selection requires exactly one matching member", [binding.from_step])
+                raise InvalidDependency._from_core(
+                    "response collection selection requires exactly one matching member",
+                    [binding.from_step])
             if binding.member_field not in matches[0]:
-                raise MissingDependency("response collection selected member field is missing", [binding.from_step])
+                raise MissingDependency._from_core(
+                    "response collection selected member field is missing", [binding.from_step])
             value = matches[0][binding.member_field]
         if value is None:
-            raise InvalidDependency(
+            raise InvalidDependency._from_core(
                 f"binding '{binding.placeholder}' (from step "
                 f"'{binding.from_step}', field '{binding.field}') binds "
                 f"{binding.placeholder} to a null value", [binding.from_step]
             )
-        try:
-            _require_data(value)
-        except ValueError:
-            raise InvalidDependency("response-derived value requires finite JSON-like data",
-                                    [binding.from_step]) from None
+        owned = call_external("Response binding", _copy_field, value)
+        if owned is None:
+            raise InvalidDependency._from_core(
+                "response-derived value requires finite JSON-like data", [binding.from_step])
         # Each consumer owns its values; callbacks cannot rewrite the retained
         # prior observation through a response-derived container.
-        values[binding.placeholder] = copy.deepcopy(value)
+        values[binding.placeholder] = owned
     return values
 
 
@@ -209,7 +259,7 @@ def prepare_step(step, scenario, prior_norms):
     def invalid(node, message):
         dependencies = _sources(node, inputs, by_key, flow_sources=scenario.flow_input_sources)
         if dependencies:
-            raise InvalidDependency(message, dependencies)
+            raise InvalidDependency._from_core(message, dependencies)
         raise ValueError(message)
 
     def concrete(node):
@@ -217,6 +267,7 @@ def prepare_step(step, scenario, prior_norms):
             value, error = value_ops.resolve(node, bound_values=bound, inputs=scenario.inputs)
             if error:
                 operand = error.operand if isinstance(error, value_ops.ConcatOperandError) else node
+                # resolve returns a core string, including the ConcatOperandError str subclass.
                 invalid(operand, str(error))
             # Compiled include parameters may contain typed response references.
             # Literal dictionaries are never parsed as reference syntax here.
@@ -255,8 +306,8 @@ def prepare_step(step, scenario, prior_norms):
             from refracto.files import require_text_body
             try:
                 require_text_body(body, request.files)
-            except ValueError as exc:
-                invalid(request.body, str(exc))
+            except CoreError as exc:
+                invalid(request.body, diagnostic(exc, "Upload validation"))
         query = None if request.query is None else concrete(request.query)
         if query is not None:
             try:
@@ -290,14 +341,14 @@ def prepare_step(step, scenario, prior_norms):
                     require = object_state.require_id if key == "id" else object_state.require_expected
                     try:
                         require(assertion.params[key])
-                    except ValueError as exc:
-                        invalid(original.params[key], str(exc))
+                    except CoreError as exc:
+                        invalid(original.params[key], diagnostic(exc, "Assertion validation"))
                     continue
                 if assertion.check in numeric_comparison.CHECKS and key == "value":
                     try:
                         numeric_comparison.require_expected(assertion.check, assertion.params[key])
-                    except ValueError as exc:
-                        invalid(original.params[key], str(exc))
+                    except CoreError as exc:
+                        invalid(original.params[key], diagnostic(exc, "Assertion validation"))
                     continue
                 if assertion.check in field_comparison.CHECKS and key == "value":
                     try:
@@ -324,8 +375,10 @@ def prepare_step(step, scenario, prior_norms):
         object_state.require_poll(prepared, lambda node: node)
     except object_state.PollSelectionError as exc:
         selectors = [assertion.params.get("id") for assertion in step.expect.backend_state]
-        raise InvalidDependency(str(exc), _sources(selectors, inputs, by_key,
-            flow_sources=scenario.flow_input_sources)) from None
-    except ValueError as exc:
-        invalid([assertion.params.get("id") for assertion in step.expect.backend_state], str(exc))
+        raise InvalidDependency._from_core(
+            diagnostic(exc, "Object polling"),
+            _sources(selectors, inputs, by_key, flow_sources=scenario.flow_input_sources)) from None
+    except CoreError as exc:
+        invalid([assertion.params.get("id") for assertion in step.expect.backend_state],
+                diagnostic(exc, "Object polling"))
     return prepared, bound

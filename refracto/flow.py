@@ -2,6 +2,7 @@
 import copy
 from dataclasses import dataclass, field
 
+from refracto.inventory import declared
 from refracto.declaration.model import Input, ResultSource, ValueRef
 from refracto.declaration import values
 from refracto.declaration.field_comparison import require_data
@@ -66,7 +67,8 @@ class FlowExecution:
             self._start = len(results)
         if self._stopped_by is not None:
             return StepResult(step.id, BLOCKED, detail="a prior Scenario stopped this Flow projection",
-                              blocked_by=[self._stopped_by], user=scenario.effective_user(step))
+                              blocked_by=[self._stopped_by], user=scenario.effective_user(step),
+                              declared_checks=declared(step, self.projection))
         return None
 
     def _value(self, source, prior_norms):
