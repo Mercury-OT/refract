@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="studio-token" content="STUDIO_CAPABILITY">
+  <title>Refract · Studio</title>
+  <link rel="icon" href="/logo.png">
+  <link rel="stylesheet" href="/studio.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+<header>
+  <div class="brand"><img width="31" height="31" alt="" src="/logo.png">Refract</div>
+  <button id="project" title="Toggle project" aria-label="Toggle project"></button>
+  <div id="modes" role="group" aria-label="Projection"></div>
+  <div class="tools">
+    <button id="left" title="Toggle project" aria-label="Toggle project"></button>
+    <button id="right" title="Toggle inspector" aria-label="Toggle inspector"></button>
+    <button id="theme" title="Switch theme" aria-label="Switch theme"></button>
+    <button id="focus" title="Focus canvas (F)" aria-label="Focus canvas"></button>
+    <button id="run" class="primary" disabled>Run</button>
+    <button id="back" class="primary" hidden>Exit replay</button>
+  </div>
+</header>
+<div role="alert" hidden id="local-warning">Full local report · Contains real data. Keep on this device. Do not share.</div>
+<main>
+  <aside id="library">
+    <div class="search"><input type="search" id="search" placeholder="Find flows or scenarios" aria-label="Search project"></div>
+    <div id="catalog"></div>
+    <div id="foot"><span id="root"></span><button id="refresh" title="Reload project" aria-label="Reload project"></button></div>
+    <div class="sash" data-resize="left" role="separator" aria-label="Project width" aria-orientation="vertical" tabindex="0"></div>
+  </aside>
+  <section id="space">
+    <section id="board" aria-label="Execution canvas">
+      <div class="bar">
+        <div id="context"></div>
+        <button id="issues-all" hidden></button>
+        <button id="steps-all" hidden></button>
+      </div>
+      <div id="viewport" tabindex="0" aria-label="Scenario nodes">
+        <div id="surface"><div id="line"></div></div>
+      </div>
+      <footer>
+        <div id="trail"></div>
+        <div class="dock">
+          <button id="pointer" aria-label="Select" title="Select"></button>
+          <button id="hand" aria-label="Pan" title="Pan canvas"></button>
+          <i></i>
+          <button id="minus" aria-label="Zoom out" title="Zoom out"></button>
+          <button id="scale" title="Reset zoom">100%</button>
+          <button id="plus" aria-label="Zoom in" title="Zoom in"></button>
+          <i></i>
+          <button id="fit" title="Fit canvas (0)" aria-label="Fit canvas"></button>
+        </div>
+      </footer>
+    </section>
+    <section id="panel">
+      <div class="sash" data-resize="bottom" role="separator" aria-label="Log height" aria-orientation="horizontal" tabindex="0"></div>
+      <div id="tabs">
+        <button id="run-log">Run log</button><button id="history">History</button>
+        <span id="last"></span>
+        <button id="collapse" aria-label="Toggle log"></button>
+      </div>
+      <div id="rows"></div>
+    </section>
+  </section>
+  <aside id="detail">
+    <div class="sash" data-resize="right" role="separator" aria-label="Inspector width" aria-orientation="vertical" tabindex="0"></div>
+    <div class="detail-header"><span id="heading">Inspector</span><button id="hide" aria-label="Close inspector"></button></div>
+    <div id="inspector"></div>
+  </aside>
+</main>
+<dialog id="confirm" aria-labelledby="run-title">
+  <h2 id="run-title">Run</h2>
+  <p id="run-name"></p>
+  <label for="target">Execution target</label>
+  <select id="target"></select>
+  <p id="consequence"></p>
+  <label class="full"><input id="full-local" type="checkbox"> Include approved local data for this run</label>
+  <p>Full local reports can contain real data. Do not share them.</p>
+  <div class="actions"><button data-close>Cancel</button><button id="start" class="primary">Start run</button></div>
+</dialog>
+<dialog id="consent" aria-labelledby="local-title">
+  <h2 id="local-title">Open full local report?</h2>
+  <p>Contains real data. Use only on this device. Do not share.</p>
+  <div class="actions"><button data-close>Cancel</button><button id="reveal" class="primary">Open locally</button></div>
+</dialog>
+<div id="notice" role="alert" hidden></div>
+</body>
+</html>
