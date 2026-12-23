@@ -234,7 +234,7 @@ def test_contract_rejects_invalid_status_before_normalizer(status):
     # execution ERROR, not a passing comparison or a leaked raw exception.
     result = contract.run(load([{"check": "success"}]), [response], ExplodingNormalizer())
     assert result.status == "FAILED" and result.steps[0].status == "ERROR"
-    assert "sensitive-normalizer-sentinel" in result.steps[0].detail
+    assert result.steps[0].detail == "Normalizer failed (AssertionError)"
     assert "sensitive-normalizer-sentinel" not in repr(result)
 
 

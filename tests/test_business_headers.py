@@ -568,12 +568,12 @@ def test_contract_normalizer_exception_with_captured_headers_is_value_free():
     assert SENTINEL not in checked.steps[0].detail + repr(checked)
 
 
-def test_legacy_unrelated_port_exception_keeps_its_existing_diagnostic():
+def test_normalizer_exception_without_headers_keeps_only_its_category():
     class Normalizer(FakeNormalizer):
         def normalize(self, response):
             raise RuntimeError("legacy normalization diagnostic")
     result = execute(load(request()), normalizer=Normalizer())
-    assert result.steps[0].detail == "legacy normalization diagnostic"
+    assert result.steps[0].detail == "Normalizer failed (RuntimeError)"
 
 
 @pytest.mark.parametrize("mode", ["backend", "e2e"])

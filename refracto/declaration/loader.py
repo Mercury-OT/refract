@@ -502,8 +502,10 @@ def load_scenario(path: str, *, file_config=None) -> Scenario:
     data = file.read_bytes()
     raw = _decode_document(data)
     dependencies = load_dependencies(file, raw, _decode_document, _load_document)
-    scenario = _load_document(raw, dependencies=dependencies, source_path=file,
-                              source_hash=hashlib.sha256(data).hexdigest())
+    digest = hashlib.sha256(data).hexdigest()
+    scenario = _load_document(raw, dependencies=dependencies, source_path=file, source_hash=digest)
+    # An all-include parent's leaf locations carry only the child digests.
+    scenario.source_sha256 = digest
     try:
         return snapshots.freeze(scenario)
     except ValueError as exc:
@@ -604,6 +606,7 @@ def _load_document(raw, *, dependencies=None, source_hash=None, flow_keys=None,
     steps, prior, assertion_count = [], _ReferenceScope(), 0
     execution_ids = set()
     source_lookup, source_ids, include_user_mappings, reference_bindings = {}, set(), {}, {}
+    parameter_origins = {}
     for item in raw["steps"]:
         if dependencies is not None or flow_keys is not None:
             from refracto.declaration.includes import instantiate, is_include, participant_mapping
@@ -616,7 +619,8 @@ def _load_document(raw, *, dependencies=None, source_hash=None, flow_keys=None,
                 mapping = participant_mapping(item, child.users, users)
                 expanded, sources = instantiate(item, dependencies, parameters, prior, mapping,
                                                 declared_parameters, implicit_anonymous=not users,
-                                                reference_bindings=reference_bindings)
+                                                reference_bindings=reference_bindings,
+                                                parameter_origins=parameter_origins)
                 include_user_mappings[sid] = dict(mapping)
                 for step in expanded:
                     if step.id in execution_ids:
@@ -784,7 +788,7 @@ def _load_document(raw, *, dependencies=None, source_hash=None, flow_keys=None,
             else:
                 raise DeclarationError("write_flow source must be a supported reference")
     result = Scenario(scenario_id, grid, "", [], [Input(k, v) for k, v in parameters.items()], description, steps,
-                      source_lookup=source_lookup,
+                      source_lookup=source_lookup, parameter_origins=parameter_origins,
                       include_dependencies={key: {"path": value[2], "sha256": value[1]}
                                             for key, value in (dependencies or {}).items()},
                       results=aliases, included_results=prior.include_results, users=list(users),

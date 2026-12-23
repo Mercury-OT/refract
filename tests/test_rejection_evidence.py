@@ -288,7 +288,7 @@ def test_execution_error_is_not_a_business_denial(projections):
     assert report.status == "FAILED"
     assert [step.status for step in domain.steps] == ["PASSED", "PASSED", "ERROR", "BLOCKED"]
     assert domain.steps[2].checks == [] and domain.steps[3].checks == []
-    assert SENSITIVE in domain.steps[2].detail
+    assert domain.steps[2].detail == "API request failed (RuntimeError)"
     _assert_sensitive_repr_hidden(app, report, SENSITIVE)
 
 

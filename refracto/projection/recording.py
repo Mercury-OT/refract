@@ -5,6 +5,7 @@ import struct
 from dataclasses import fields
 
 from refracto.declaration.values import equal
+from refracto.errors import CoreError
 from refracto.ports import BrowserNetworkIdentity, RecordedResponse, RequestSpec, UploadFile
 
 
@@ -53,22 +54,22 @@ class ProtectedRecorder:
         try:
             observed = self._recorder.responses()
         except Exception:
-            raise ValueError("Recorder could not return recorded evidence") from None
+            raise CoreError.fixed("Recorder could not return recorded evidence") from None
         if type(observed) is not list or len(observed) != len(expected):
-            raise ValueError("Recorder response count mismatch")
+            raise CoreError.fixed("Recorder response count mismatch")
         if not all(_same_recording(a, b) for a, b in zip(observed, expected)):
-            raise ValueError("Recorder changed response evidence or order")
+            raise CoreError.fixed("Recorder changed response evidence or order")
 
     def record(self, response):
         if self._failed:
-            raise ValueError("Recorder previously failed evidence validation")
+            raise CoreError.fixed("Recorder previously failed evidence validation")
         protected = copy.deepcopy(response)
         expected = [*self._expected, protected]
         try:
             try:
                 self._recorder.record(copy.deepcopy(protected))
             except Exception:
-                raise ValueError("Recorder could not record response evidence") from None
+                raise CoreError.fixed("Recorder could not record response evidence") from None
             self._check(expected)
         except Exception:
             self._failed = True

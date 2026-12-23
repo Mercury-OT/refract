@@ -75,6 +75,25 @@ not by general-purpose completeness.
 
 ## Current priority
 
+[Explicit execution and report export](tasks/execution-report-export.md)
+was authorized on 2026-12-11. The CLI may now dispatch to a trusted host
+chosen by the operator on a run command. This revises the earlier
+declaration-only responsibility of the CLI. Validation stays offline.
+Scenario files cannot designate hosts. Core has no product imports or
+implicit CLI projection selection. See the [provisional, two-profile
+exchange contract](report-export.md). Independent review and local
+acceptance passed on 2026-12-12. Submission is separate.
+
+[Execution exception diagnostics](tasks/execution-exception-diagnostics.md)
+was authorized on 2026-12-11. The bounded repair passed independent
+review and local acceptance. Submission is separate.
+
+[Declared checks](tasks/declared-check-inventory.md) add provisional
+positions and links to existing observations. Independent review and
+local acceptance passed on 2026-12-11. The separate [aggregate
+status options](tasks/report-status-options.md) await a maintainer decision.
+No aggregate change is included.
+
 The [browser departure-report repair](tasks/browser-departure-report.md) covers
 an explicitly configured live page report and the loss of an optional background
 response from a retired document. It preserves primary action evidence on reopen.

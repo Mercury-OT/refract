@@ -10,26 +10,32 @@ def is_scalar(value):
             or (type(value) is float and math.isfinite(value)))
 
 
-def resolve_matching(matching, *, bound_values=None, inputs=None):
+def _matching_values(matching, *, bound_values=None, inputs=None):
     """Resolve matching values without including their contents in errors."""
     resolved = {}
     for key, declared in matching.items():
         value, error = values.resolve(declared, bound_values=bound_values, inputs=inputs)
         if error is not None:
-            raise ValueError(error)
+            return None, error
         if not is_scalar(value):
-            raise ValueError(f"collection matching field {key!r} requires a finite scalar")
+            return None, f"collection matching field {key!r} requires a finite scalar"
         resolved[key] = value
+    return resolved, None
+
+
+def resolve_matching(matching, *, bound_values=None, inputs=None):
+    resolved, error = _matching_values(matching, bound_values=bound_values, inputs=inputs)
+    if error is not None:
+        raise ValueError(error)
     return resolved
 
 
 def evaluate(fields, field, matching, count, *, bound_values=None, inputs=None):
     """Return (passed, safe detail), never silently discarding malformed rows."""
     prefix = f"collection={field!r} matching_keys={sorted(matching)!r}"
-    try:
-        expected = resolve_matching(matching, bound_values=bound_values, inputs=inputs)
-    except ValueError as exc:
-        return False, f"{prefix} {exc}"
+    expected, error = _matching_values(matching, bound_values=bound_values, inputs=inputs)
+    if error is not None:
+        return False, f"{prefix} {error}"
     if field not in fields:
         return False, f"{prefix} collection is missing"
     collection = fields[field]

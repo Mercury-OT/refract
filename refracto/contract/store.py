@@ -10,6 +10,7 @@ import copy
 from typing import Literal
 
 from refracto.declaration import values
+from refracto.errors import CoreError
 from refracto.declaration import collections
 from refracto.declaration import http_status
 from refracto.declaration import field_comparison
@@ -150,19 +151,19 @@ def provider_contract(recordings, normalizer, *, required_status_keys=frozenset(
         if required_files is not None and key in required_files:
             from refracto.files import same_files
             if not same_files(r.request.files, required_files[key]):
-                raise ValueError("provider recording upload evidence differs from declaration")
+                raise CoreError.fixed("provider recording upload evidence differs from declaration")
         if required_users is not None and key in required_users:
             user = required_users[key]
             generation = getattr(r, "session_generation", None)
             if (getattr(r, "user", None) != user or type(generation) is not int
                     or (generation != 0 if user is None else generation < 1)):
-                raise ValueError("provider recording user/session attribution is unavailable or mismatched")
+                raise CoreError.fixed("provider recording user/session attribution is unavailable or mismatched")
             if required_sessions is not None and generation != required_sessions.get(step_id):
-                raise ValueError("provider recording session generation does not match execution provenance")
+                raise CoreError.fixed("provider recording session generation does not match execution provenance")
         if getattr(r, "is_final", True) is False:
             continue
         if required_users is not None and key in entries:
-            raise ValueError("multiple final provider recordings have the same declared identity")
+            raise CoreError.fixed("multiple final provider recordings have the same declared identity")
         observed_status = getattr(r, "status", None)
         observed_headers = copy.deepcopy(r.header_items)
         observed_status = observed_status if http_status.valid(observed_status) else None
@@ -219,7 +220,7 @@ def diff(consumer: Contract, provider: Contract, *, inputs=None, bound_values_by
         have = provider.entries.get(key)
         if have is None:
             if want.header_constraints:
-                raise ValueError("response header evidence is unavailable for contract checking")
+                raise CoreError.fixed("response header evidence is unavailable for contract checking")
             out.append(ContractMismatch(endpoint=key, missing_fields=want.response_fields,
                                         note="endpoint not observed in provider recordings"))
             continue
@@ -243,7 +244,7 @@ def diff(consumer: Contract, provider: Contract, *, inputs=None, bound_values_by
                 expected, error = values.resolve(constraint.params["value"],
                     bound_values=bound_values_by_step.get(step_id), inputs=inputs)
                 if error is not None:
-                    raise ValueError("response header reference is unavailable for contract checking")
+                    raise CoreError.fixed("response header reference is unavailable for contract checking")
             ok, detail = header_ops.evaluate(constraint.check, constraint.params["header"],
                                              expected, have.header_items)
             if not ok:

@@ -13,8 +13,10 @@ remain recording evidence, but do not change which declared endpoint a provider
 response satisfies.
 """
 from refracto.contract import store
+from refracto.errors import CoreError, diagnostic
 from refracto.declaration import object_state, values
 from refracto.declaration.run_values import ensure_bound_run_values
+from refracto.inventory import declared
 from refracto.report import (CheckResult, DomainResult, StepResult, PASSED, FAILED,
                             ERROR, BLOCKED, NOT_APPLICABLE, SKIPPED, COMPLETED)
 
@@ -23,7 +25,7 @@ def _execution_provenance(scenario, recordings, execution_steps, flow_blocks=Non
     """Validate core execution metadata before trusting an unexecuted outcome."""
     if execution_steps is None:
         if any(step.session == "new" for step in scenario.steps):
-            raise ValueError("session replacement requires backend execution provenance for contract checking")
+            raise CoreError.fixed("session replacement requires backend execution provenance for contract checking")
         return ({step.id: 0 if scenario.effective_user(step) is None else 1
                  for step in scenario.steps}, {})
     declarations = {step.id: step for step in scenario.steps}
@@ -35,18 +37,18 @@ def _execution_provenance(scenario, recordings, execution_steps, flow_blocks=Non
     for result in execution_steps:
         declaration = declarations.get(result.step_id)
         if declaration is None or result.step_id in seen_steps or result.status not in statuses:
-            raise ValueError("missing, duplicate or invalid backend execution provenance")
+            raise CoreError.fixed("missing, duplicate or invalid backend execution provenance")
         seen_steps.add(result.step_id)
         outcomes[result.step_id] = result
         if result.user != scenario.effective_user(declaration):
-            raise ValueError("backend execution user differs from declaration")
+            raise CoreError.fixed("backend execution user differs from declaration")
         if result.status in (BLOCKED, NOT_APPLICABLE):
             if (result.step_id in recorded_steps or result.session_generation is not None
                     or result.response_origin is not None or result.trace_id is not None
                     or result.checks or result.resolved_bindings):
-                raise ValueError("unexecuted backend provenance contradicts recorded execution")
+                raise CoreError.fixed("unexecuted backend provenance contradicts recorded execution")
             if result.status == NOT_APPLICABLE and declaration.request is not None:
-                raise ValueError("request-bearing step cannot have not-applicable backend provenance")
+                raise CoreError.fixed("request-bearing step cannot have not-applicable backend provenance")
             if declaration.request is not None:
                 unexecuted[result.step_id] = StepResult(
                     result.step_id, BLOCKED, user=result.user,
@@ -56,10 +58,10 @@ def _execution_provenance(scenario, recordings, execution_steps, flow_blocks=Non
         if result.session_generation is not None:
             if (type(result.session_generation) is not int
                     or (result.session_generation != 0 if result.user is None else result.session_generation < 1)):
-                raise ValueError("invalid backend session generation provenance")
+                raise CoreError.fixed("invalid backend session generation provenance")
             generations[result.step_id] = result.session_generation
     if seen_steps != set(declarations):
-        raise ValueError("missing backend execution provenance")
+        raise CoreError.fixed("missing backend execution provenance")
     for step_id in unexecuted:
         causes = outcomes[step_id].blocked_by
         # Generated parameter IDs may disagree without depending on an earlier
@@ -72,19 +74,19 @@ def _execution_provenance(scenario, recordings, execution_steps, flow_blocks=Non
         # retains its existing same-Scenario dependency/continuation checks.
         if flow_blocks is not None and step_id in flow_blocks:
             if tuple(causes) != tuple(flow_blocks[step_id]) or not causes:
-                raise ValueError("Flow blocked provenance differs from its execution snapshot")
+                raise CoreError.fixed("Flow blocked provenance differs from its execution snapshot")
             continue
         if (type(causes) is not list or not causes
                 or any(type(cause) is not str or cause not in declarations
                        or positions[cause] >= positions[step_id] for cause in causes)):
-            raise ValueError("blocked backend provenance has no valid earlier cause")
+            raise CoreError.fixed("blocked backend provenance has no valid earlier cause")
         stopped = len(causes) == 1 and (
             outcomes[causes[0]].status in (ERROR, SKIPPED)
             or (outcomes[causes[0]].status == FAILED
                 and declarations[causes[0]].on_failure == "stop"))
         dependencies = {binding.from_step for binding in declarations[step_id].bind}
         if not stopped and not set(causes).issubset(dependencies):
-            raise ValueError("blocked backend provenance contradicts continuation policy")
+            raise CoreError.fixed("blocked backend provenance contradicts continuation policy")
     return generations, unexecuted
 
 
@@ -107,8 +109,16 @@ def _conflicting_object_ids(scenario, step):
     return False
 
 
+def _global_error(exc, groups, not_checked):
+    candidates = tuple(item for group in groups.values() for item in group)
+    error = StepResult("contract", ERROR, detail=diagnostic(exc, "Contract"),
+                       declared_checks=candidates)
+    return DomainResult("contract", steps=[error], not_checked=not_checked)
+
+
 def run(scenario, provider_recordings, normalizer, *, execution_steps=None,
         flow_blocks=None) -> DomainResult:
+    groups = {step.id: declared(step, "contract") for step in scenario.steps}
     not_checked = [f"{step.id}: {check} is outside contract scope"
                    for step in scenario.steps
                    for check in dict.fromkeys(a.check for a in step.expect.backend_state
@@ -128,8 +138,7 @@ def run(scenario, provider_recordings, normalizer, *, execution_steps=None,
         from refracto.files import preflight
         preflight(scenario, capability=False)
     except ValueError as exc:
-        return DomainResult("contract", steps=[StepResult("contract", ERROR, detail=str(exc))],
-                            not_checked=not_checked)
+        return _global_error(exc, groups, not_checked)
     consumer = store.consumer_contract(scenario)
     if not consumer.entries or not any(step.request and step.expect.response for step in scenario.steps):
         return DomainResult(projection="contract", steps=[], not_checked=not_checked)
@@ -144,26 +153,29 @@ def run(scenario, provider_recordings, normalizer, *, execution_steps=None,
                             for step in scenario.steps if step.request is not None},
             required_sessions=generations)
     except Exception as exc:
-        return DomainResult("contract", steps=[StepResult("contract", ERROR, detail=str(exc))],
-                            not_checked=not_checked)
-    mismatches, errors, evaluated = [], [], 0
+        return _global_error(exc, groups, not_checked)
+    mismatches, errors, evaluated = [], [], []
     for key, requirement in consumer.entries.items():
         if key[0] in unexecuted:
+            unexecuted[key[0]].declared_checks = groups[key[0]]
             continue
         try:
             bound_values = store.provider_binding_values(scenario, provider, step_ids={key[0]})
             mismatches.extend(store.diff(
                 store.Contract({key: requirement}), provider, inputs=scenario.inputs,
                 bound_values_by_step=bound_values))
-            evaluated += 1
+            evaluated.append(key[0])
         except Exception:
             # This consumer cannot be evaluated honestly. Preserve its error,
             # but do not discard independent observations from other endpoints.
-            errors.append(StepResult(key[0], ERROR,
+            errors.append(StepResult(key[0], ERROR, declared_checks=groups[key[0]],
                 detail="provider response dependency or evidence is unavailable for contract checking"))
 
+    # A diff describes a group. It never supplies individual assertion verdicts.
+    inventory = tuple(item for step_id in evaluated for item in groups[step_id])
     if not mismatches:
-        checks = [CheckResult("contract", "diff", True, "no drift", step="contract")]
+        checks = [CheckResult("contract", "diff", True, "no drift", step="contract",
+                              declarations=inventory)]
         status = PASSED
     else:
         checks = []
@@ -190,10 +202,11 @@ def run(scenario, provider_recordings, normalizer, *, execution_steps=None,
                 False,
                 " ".join(details),
                 step=mismatch.endpoint[0] or "contract",
+                declarations=groups[mismatch.endpoint[0]],
             ))
         status = FAILED
 
-    summary = [StepResult(step_id="contract", status=status, checks=checks)] if evaluated else []
+    summary = [StepResult("contract", status, checks=checks, declared_checks=inventory)] if evaluated else []
     return DomainResult(projection="contract",
                         steps=errors + summary + list(unexecuted.values()),
                         not_checked=not_checked)

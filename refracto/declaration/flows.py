@@ -37,7 +37,7 @@ def _read(path, label):
 def _compile(flow_id, description, users, definitions, calls, dependencies, policy):
     """Rewrite typed references only; literal data is never reinterpreted."""
     inputs, steps, nodes, sources, all_bindings, user_mappings = [], [], [], {}, {}, {}
-    dependency_view = {}
+    dependency_view, parameter_origins = {}, {}
     for call in calls:
         node_id, target = call["id"], call["scenario"]
         child, metadata = dependencies[target]
@@ -56,6 +56,8 @@ def _compile(flow_id, description, users, definitions, calls, dependencies, poli
         def flow_input(key):
             if key not in flow_inputs:
                 flow_inputs[key] = f"@flow-read:{node_id}:{len(flow_inputs)}"
+                parameter_origins[flow_inputs[key]] = {
+                    "name": key, "scenario_id": child.id, "flow_node_id": node_id}
             return flow_inputs[key]
 
         def binding(key):
@@ -76,6 +78,13 @@ def _compile(flow_id, description, users, definitions, calls, dependencies, poli
 
         for key, value in child.parameters.items():
             inputs.append(Input(namespace[key], _map(value, convert)))
+            # Capture authored identity while the namespace is available. A
+            # generated positional slot alone is unstable across source edits.
+            origin = child.parameter_origins.get(key)
+            parameter_origins[namespace[key]] = (
+                {"name": key, "scenario_id": child.id, "flow_node_id": node_id} if origin is None else
+                {"name": origin["name"], "scenario_id": origin["scenario_id"], "flow_node_id": node_id,
+                 "include_step_id": f"{node_id}/{origin['include_step_id']}"})
         for original in child.steps:
             request = original.request
             if request is not None:
@@ -134,7 +143,7 @@ def _compile(flow_id, description, users, definitions, calls, dependencies, poli
         _error("Flow exceeds 10000 expanded leaves")
     scenario = Scenario(flow_id, None, "", [], inputs, description, steps, users=list(users),
                         source_lookup=sources, reference_bindings=all_bindings,
-                        include_user_mappings=user_mappings)
+                        include_user_mappings=user_mappings, parameter_origins=parameter_origins)
     validate_instantiated(scenario)
     return Flow(flow_id, description, list(users), definitions, nodes, scenario, dependency_view, policy)
 

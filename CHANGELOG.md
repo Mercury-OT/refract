@@ -5,6 +5,15 @@ record, not a complete project changelog or a newly published package release.
 The development package version remains `0.1.0`; use the commit anchors below
 when identifying these Python interface changes.
 
+## 2026-12-11. Execution error diagnostics
+
+Integration failures now identify an operation and a fixed category. Code
+that parsed exception messages from step details should use step status
+and the reported operation instead. A failing recorder factory or adapter
+lookup outside a step raises a sanitized `ValueError` before a report can
+be returned. Inspect the failing integration locally for deeper diagnosis.
+Normal returned data and recordings can still contain private values.
+
 ## 2026-11-21: opt-in live background WebSockets
 
 `BackgroundWebSocket(path, query_keys=())` and the optional

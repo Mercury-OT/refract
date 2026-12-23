@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from refracto.ports import UploadFile
+from refracto.errors import CoreError
 
 _TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", re.ASCII)
 _DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
@@ -52,12 +53,12 @@ def require_text_body(body, files, *, unknown=()):
     if body is None or any(body is item for item in unknown):
         return
     if type(body) is not dict:
-        raise ValueError("upload body must be a flat mapping of text fields")
+        raise CoreError.fixed("upload body must be a flat mapping of text fields")
     if set(body) & set(files):
-        raise ValueError("upload text and file fields must not overlap")
+        raise CoreError.fixed("upload text and file fields must not overlap")
     if any(type(key) is not str or not key or type(value) is not str
            and not any(value is item for item in unknown) for key, value in body.items()):
-        raise ValueError("upload body values must be strings")
+        raise CoreError.fixed("upload body values must be strings")
 
 
 def known_body(body, parameters):
@@ -72,7 +73,7 @@ def require_files(value):
     if value is None:
         return
     if type(value) is not dict or len(value) != 1:
-        raise ValueError("prepared files must contain exactly one upload")
+        raise CoreError.fixed("prepared files must contain exactly one upload")
     name, asset = next(iter(value.items()))
     if (type(name) is not str or _TOKEN.fullmatch(name) is None
             or type(asset) is not UploadFile or type(asset.filename) is not str
@@ -82,7 +83,7 @@ def require_files(value):
             or type(asset.data) is not bytes or type(asset.sha256) is not str
             or _DIGEST.fullmatch(asset.sha256) is None
             or hashlib.sha256(asset.data).hexdigest() != asset.sha256):
-        raise ValueError("prepared upload requires a safe filename and verified immutable bytes")
+        raise CoreError.fixed("prepared upload requires a safe filename and verified immutable bytes")
 
 
 def require_file(value):
@@ -94,7 +95,7 @@ def require_browser_file(value):
     """Reject filename spellings ambiguous under browser multipart escaping."""
     require_file(value)
     if '"' in value.filename or re.search(r"%(?:22|0a|0d)", value.filename, re.IGNORECASE):
-        raise ValueError("browser upload filename escaping is unsupported")
+        raise CoreError.fixed("browser upload filename escaping is unsupported")
 
 
 def same_files(actual, expected):
@@ -191,30 +192,30 @@ def preflight(scenario, api=None, *, capability=True, api_requests_only=False):
                     or step.poll is not None or step.object_poll is not None
                     or step.request is not None or step.request_asserted
                     or step.expect.response or step.expect.backend_state):
-                raise ValueError("UI file selection requires a literal target and UI expectations only")
+                raise CoreError.fixed("UI file selection requires a literal target and UI expectations only")
             require_file(step.file)
         elif step.file is not None or step.file_descriptor is not None:
-            raise ValueError("file is only supported on select_file steps")
+            raise CoreError.fixed("file is only supported on select_file steps")
         request = step.request
         if request is None:
             continue
         if request.file_descriptors is not None and request.files is None:
-            raise ValueError("upload assets have not been frozen")
+            raise CoreError.fixed("upload assets have not been frozen")
         if request.files is None:
             continue
         present = present or not api_requests_only or step.action == "request"
         if (step.poll is not None or not (
                 step.action == "request" and not step.request_asserted
                 or step.action == "click" and step.request_asserted)):
-            raise ValueError("uploads require an explicit API action or declared click request")
+            raise CoreError.fixed("uploads require an explicit API action or declared click request")
         require_files(request.files)
         body = known_body(request.body, scenario.parameters)
         require_text_body(body, request.files, unknown=(UNKNOWN, STRING))
     if present and capability:
-        callback = getattr(api, "supports_file_upload", None)
         try:
+            callback = getattr(api, "supports_file_upload", None)
             supported = callable(callback) and callback() is True
         except Exception:
-            raise ValueError("API file upload capability check failed") from None
+            raise CoreError.fixed("API file upload capability check failed") from None
         if not supported:
-            raise ValueError("API file upload capability not supported")
+            raise CoreError.fixed("API file upload capability not supported")

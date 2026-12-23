@@ -24,6 +24,23 @@ COMPLETED = "COMPLETED"      # action completed; no assertion was evaluated
 NOT_APPLICABLE = "NOT_APPLICABLE"  # action outside the selected projection
 
 
+@dataclass(frozen=True)
+class DeclaredCheck:
+    """One value-free obligation in an expanded step, indexed within its point."""
+    step_id: str
+    point: str
+    index: int
+    check: str
+
+
+@dataclass(frozen=True)
+class ScalarDifference:
+    """Exact, sensitive observation retained only on scalar equality mismatch."""
+    field: str
+    present: bool
+    value: object = field(repr=False, metadata={"sensitive": True})
+
+
 @dataclass
 class CheckResult:
     point: str
@@ -31,6 +48,10 @@ class CheckResult:
     ok: bool
     detail: str = field(default="", repr=False)
     step: str = ""
+    declarations: tuple[DeclaredCheck, ...] = field(default=(), kw_only=True, repr=False, compare=False)
+    attempt_index: int | None = field(default=None, kw_only=True, repr=False, compare=False)
+    scalar_difference: ScalarDifference | None = field(default=None, kw_only=True, repr=False,
+                                                       compare=False, metadata={"sensitive": True})
 
 
 @dataclass(frozen=True)
@@ -69,6 +90,7 @@ class StepResult:
     attempts: int = 1
     trace_id: object = None
     detail: str = field(default="", repr=False)
+    declared_checks: tuple[DeclaredCheck, ...] = field(default=(), kw_only=True, repr=False, compare=False)
     not_checked: list[str] = field(default_factory=list, kw_only=True)
     after_failures: list[str] = field(default_factory=list, kw_only=True, compare=False)
     blocked_by: list[str] = field(default_factory=list, kw_only=True, compare=False)

@@ -1,6 +1,7 @@
 """Bounded numeric and list-length checks over actual response evidence."""
 import math
 
+from refracto.errors import CoreError
 from refracto.declaration import field_comparison, values, vocabulary
 
 CHECKS = frozenset({"field_compare", "collection_length"})
@@ -15,8 +16,9 @@ def require_expected(check, value):
         return
     if check == "collection_length" and type(value) is int and value >= 0:
         return
-    domain = "finite number" if check == "field_compare" else "non-negative integer"
-    raise ValueError(f"{check} value must be a {domain}")
+    if check == "field_compare":
+        raise CoreError.fixed("field_compare value must be a finite number")
+    raise CoreError.fixed("collection_length value must be a non-negative integer")
 
 
 def require_operator(op):

@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+from refracto.errors import CoreError
 from refracto.declaration.model import Input, RunUnique, RunTime, StringConcat, ValueRef
 
 
@@ -112,7 +113,7 @@ def _has_run_value(node, kind):
 def ensure_bound_run_values(scenario):
     """Low-level projections must not generate a token or pass an unbound run."""
     if any(_has_run_value(item.value, (RunUnique, RunTime)) for item in scenario.inputs):
-        raise ValueError("run values must be explicitly bound before projection execution")
+        raise CoreError.fixed("run values must be explicitly bound before projection execution")
 
 
 def _run_clock(scenario, run_time):

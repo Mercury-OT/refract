@@ -4,16 +4,12 @@ import copy
 from refracto.declaration.model import ValueRef, RunUnique, RunTime, StringConcat
 
 
-def expansion_view(scenario):
+def value_renderer(scenario, *, literals=True):
+    """Render typed references identically for source review and bounded export."""
     if scenario.run_values_bound:
         raise ValueError("expanded review requires a symbolic declaration, not a bound run")
-    parameters = scenario.parameters
     bindings = dict(scenario.reference_bindings)
     bindings.update({binding.placeholder: binding for step in scenario.steps for binding in step.bind})
-
-    def aliases(items):
-        return {name: {"from_step": source.from_step, "response_field": source.response_field}
-                for name, source in items.items()}
 
     def value(node):
         if isinstance(node, RunUnique):
@@ -44,11 +40,29 @@ def expansion_view(scenario):
             length, _, rest = node.key.partition(":")
             count = int(length)
             return {"kind": "reference", "from_step": rest[:count], "response_field": rest[count + 1:]}
+        if not literals:
+            if isinstance(node, (dict, list)):
+                children = node.values() if isinstance(node, dict) else node
+                references = [item for item in map(value, children) if item["kind"] != "withheld"]
+                if references:
+                    return {"kind": "withheld-container", "references": references}
+            return {"kind": "withheld"}
         if isinstance(node, list):
             return {"kind": "list", "items": [value(item) for item in node]}
         if isinstance(node, dict):
             return {"kind": "object", "entries": {key: value(item) for key, item in node.items()}}
         return {"kind": "literal", "value": node}
+
+    return value
+
+
+def expansion_view(scenario):
+    value = value_renderer(scenario)
+    parameters = scenario.parameters
+
+    def aliases(items):
+        return {name: {"from_step": source.from_step, "response_field": source.response_field}
+                for name, source in items.items()}
 
     def request(template):
         result = {"method": template.method, "path": [value(item) for item in template.path_segments]}

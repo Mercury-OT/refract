@@ -168,7 +168,7 @@ def participant_mapping(call, child_users, parent_users):
 
 
 def instantiate(call, dependencies, parameters, prior, mapping, caller_parameters, *, implicit_anonymous=False,
-                reference_bindings=None):
+                reference_bindings=None, parameter_origins=None):
     from refracto.declaration.loader import _data, _mapping, _binding
     _mapping(call, {"id", "do", "with", "user", "with_users"}, "include step")
     sid = call["id"]
@@ -182,6 +182,8 @@ def instantiate(call, dependencies, parameters, prior, mapping, caller_parameter
         while generated in parameters or generated in namespace.values():
             generated = "@" + generated
         namespace[key] = generated
+        if parameter_origins is not None:
+            parameter_origins[generated] = {"name": key, "scenario_id": child.id, "include_step_id": sid}
     for key, default in child.parameters.items():
         if key in overrides:
             value = _data(overrides[key], caller_parameters, prior, external, "include with value")
