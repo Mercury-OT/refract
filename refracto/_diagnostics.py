@@ -119,6 +119,7 @@ FIXED = frozenset({
     'Normalizer changed request query evidence',
     'Normalizer changed request upload evidence',
     'Normalizer must return NormalizedResponse with boolean succeeded and string-keyed fields',
+    'Object absence requires a prior presence observation',
     'Object state execution identity is unavailable',
     'Object state identity is ambiguous',
     'Object state observation is incomplete',

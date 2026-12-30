@@ -6,7 +6,6 @@ new product executions, or a simulation of their downstream system effects.
 
 import argparse
 from copy import deepcopy
-from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
@@ -16,6 +15,7 @@ from refracto.declaration.binding import resolve_bindings
 from refracto.declaration.loader import load_scenario
 from refracto.declaration.model import Input, RunUnique
 from refracto.declaration.run_values import bind_run_values
+from refracto.exporting import _step
 from refracto.ports import RecordedResponse, RequestSpec
 from refracto.projection.backend import _eval_response
 from refracto.projection import contract
@@ -101,7 +101,7 @@ def evaluate(declaration, recordings):
     contract_result = contract.run(declaration, deepcopy(recordings), MattermostNormalizer())
     return {"response_assertions_passed": all(row["ok"] for row in checks),
             "checks": checks, "contract_status": contract_result.status,
-            "contract_steps": [asdict(step) for step in contract_result.steps]}
+            "contract_steps": [_step(step, None) for step in contract_result.steps]}
 
 
 def inject(control, recordings, target):

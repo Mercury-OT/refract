@@ -13,9 +13,10 @@ import yaml
 
 from refracto.declaration.loader import load_scenario
 from refracto.recorder import InMemoryRecorder
-from refracto.runner import Adapters, run_scenario
+from refracto.runner import Adapters, PollConfig, _run_loaded_scenario
 
 from .adapters import MattermostHttp, MattermostNormalizer, single_header, strict_json
+from .channel_audit import checks_complete, native_steps
 from .run import sha256, source_manifest, utc_now, write_json
 
 
@@ -61,12 +62,11 @@ def _bind_reviewed(reviewed_path, fixture, directory):
         declaration["parameters"][name] = fixture[name]
     bound = directory / "bound.yaml"
     bound.write_text(yaml.safe_dump(declaration, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    load_scenario(bound)
-    return bound, template
+    return bound, template, load_scenario(bound)
 
 
 def bind_declaration(reviewed_path, fixture, directory):
-    bound, _ = _bind_reviewed(reviewed_path, fixture, directory)
+    bound, _, _ = _bind_reviewed(reviewed_path, fixture, directory)
     return bound
 
 
@@ -75,14 +75,6 @@ def sources():
         str(path.relative_to(ROOT)): sha256(path)
         for path in sorted((ROOT / "refracto_browser").rglob("*.py"))
     }}
-
-
-def native_steps(domain):
-    return {s.step_id: {
-        "status": s.status, "checks": [{"point": c.point, "check": c.check, "ok": c.ok} for c in s.checks],
-        "blocked_by": s.blocked_by,
-        "reason": s.detail if s.status == "ERROR" else None,
-    } for s in domain.steps}
 
 
 def safe_record(record):
@@ -107,7 +99,7 @@ def page_observations(events):
     for step, event in events.items():
         row = select_fields(event, ("action", "target", "action_id", "context_id", "new_document",
                                     "frame_id", "document_before", "document_after", "duration_seconds",
-                                    "timeline_complete", "associated_count", "safe_reason"))
+                                    "timeline_complete", "associated_count"))
         row["rendered"] = {}
         for anchor, field in (("channel.view", "path"), ("channel.composer", "value"),
                               ("channel.posts", "message")):
@@ -134,9 +126,10 @@ def page_observations(events):
     return output
 
 
-def classify(steps, observations, records):
-    """Judge only complete observations and retain successes before any blocker."""
+def classify(steps, observations, records, plan):
+    """Experimental evidence audit. Never revise the native step verdicts."""
     facts = {}
+    request = next(s.request for s in plan.steps if s.id == "send")
     sent = [r for r in records if r["step"] == "send"]
     for name in STEPNAMES:
         step = steps.get(name, {})
@@ -151,7 +144,8 @@ def classify(steps, observations, records):
         if name in ("enter_channel", "enter_message"):
             usable = usable and "channel.composer" in rendered
         if name == "send":
-            usable = len(sent) == 1 and sent[0]["method"] == "POST" and sent[0]["actual_path"] == "/api/v4/posts"
+            usable = (len(sent) == 1 and sent[0]["method"] == request.method
+                      and sent[0]["actual_path"] == "/api/v4/" + request.path)
         if name == "reopen_channel":
             entered = observations.get("enter_channel", {})
             rows = rendered.get("channel.posts")
@@ -177,11 +171,12 @@ def classify(steps, observations, records):
     return facts
 
 
-def same_text_control(observations, records, old_id):
+def same_text_control(observations, records, old_id, plan):
     """Compare the independently seeded row and the newly returned ID on both pages."""
     sent = [r for r in records if r["step"] == "send"]
     new_id = sent[0]["response"].get("id") if len(sent) == 1 else None
-    digest = hashlib.sha256(b"Friday delivery").hexdigest()
+    message = next(i.value for i in plan.inputs if i.kind == "message")
+    digest = hashlib.sha256(message.encode("utf-8")).hexdigest()
     evidence = {"old_id": old_id, "new_id": new_id, "pages": {}}
     for step in ("enter_channel", "reopen_channel"):
         event = observations.get(step, {})
@@ -213,7 +208,7 @@ def run(fixture_path, directory, reviewed_path=CANONICAL):
         raise ValueError("fixture is missing an independent binding")
     if not re.fullmatch(r"/[a-z0-9_-]+/channels/[a-z0-9_-]+", fixture["channel_path"]):
         raise ValueError("invalid local channel route")
-    bound, template = _bind_reviewed(reviewed_path, fixture, directory)
+    bound, template, plan = _bind_reviewed(reviewed_path, fixture, directory)
     if template == SAME_TEXT:
         old_id = fixture.get("old_post_id")
         if not isinstance(old_id, str) or not re.fullmatch(r"[a-z0-9]{26}", old_id):
@@ -238,24 +233,25 @@ def run(fixture_path, directory, reviewed_path=CANONICAL):
         ui = ChannelPageUi(fixture["base_url"], fixture["channel_path"])
         auth = ChannelPageAuth(fixture["member_id"], fixture["storage_state"])
         adapters = Adapters(auth, None, None, ui, InMemoryRecorder, None, MattermostNormalizer())
-        report = run_scenario(bound, adapters, projections=("e2e",))
+        report = _run_loaded_scenario(plan, adapters, projections=("e2e",), poll_config=PollConfig())
         domain, = report.domains
         steps = native_steps(domain)
+        result.update(native_status=report.status, domain_status=domain.status, steps=steps)
+        result["checks_complete"] = checks_complete(plan, domain, STEPNAMES)
         observations = page_observations(ui.observations)
         records = [safe_record(r) for r in domain.provider_recordings]
-        facts = classify(steps, observations, records)
-        passed = report.passed and all(v == "PASS" for v in facts.values())
+        facts = classify(steps, observations, records, plan)
+        passed = report.passed and result["checks_complete"] and all(v == "PASS" for v in facts.values())
         if template == SAME_TEXT:
-            control = same_text_control(observations, records, fixture["old_post_id"])
+            control = same_text_control(observations, records, fixture["old_post_id"], plan)
             result["same_text_control"] = control
             passed = passed and control["verified"]
-        result.update(native_status=report.status, domain_status=domain.status, steps=steps,
-                      observations=observations, recordings=records, obligations=facts, strict_pass=passed,
+        result.update(observations=observations, recordings=records, obligations=facts, strict_pass=passed,
                       run_unique_values=report.run_unique_values,
                       diagnostic_posts=[select_fields(row, ("method", "path", "status")) for row in ui.diagnostic_posts],
                       status="FAIL" if "FAIL" in facts.values() else "PASS" if passed else UNKNOWN)
-    except Exception as exc:
-        result["runner_error_type"] = type(exc).__name__
+    except Exception:
+        result["runner_error_type"] = "pilot_execution_error"
     result["integrity"] = (sha256(directory / "reviewed.yaml") == sha256(reviewed_path) == frozen["reviewed"]
                            and sha256(bound) == frozen["bound"] and sha256(fixture_path) == frozen["fixture"]
                            and sources() == frozen["sources"] and sha256(template) == frozen["public_template"])
@@ -268,6 +264,7 @@ def run(fixture_path, directory, reviewed_path=CANONICAL):
             result = {"strict_pass": False, "native_status": None, "status": UNKNOWN,
                       "obligations": dict.fromkeys(STEPNAMES, UNKNOWN), "export_error": "credential_reflection"}
             break
+    result["verdict_scope"] = "experimental_page_audit"
     write_json(directory / "result.json", result)
     return result
 
@@ -279,7 +276,7 @@ def main():
     parser.add_argument("--scenario", type=Path, default=CANONICAL)
     args = parser.parse_args()
     result = run(args.fixture, args.output_dir, args.scenario)
-    print(json.dumps({"native": result["native_status"], "business": result["status"],
+    print(json.dumps({"native": result["native_status"], "experimental_audit": result["status"],
                       "obligations": result["obligations"]}))
     return 0 if result["strict_pass"] else 1
 

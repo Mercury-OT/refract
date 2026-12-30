@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-from collections import Counter
 import re
 import subprocess
 import time
@@ -12,12 +11,12 @@ import time
 import yaml
 
 from refracto.declaration.loader import load_scenario
-from refracto.errors import ActionFailureReason
 from refracto.recorder import InMemoryRecorder
-from refracto.runner import Adapters, run_scenario
+from refracto.runner import Adapters, PollConfig, _run_loaded_scenario
 
 from .adapters import MattermostHttp, MattermostNormalizer, single_header, strict_json
-from .channel_message import ROOT, UNKNOWN, native_steps, page_observations, safe_record, select_fields, sources
+from .channel_audit import checks_complete, native_steps
+from .channel_message import ROOT, UNKNOWN, page_observations, safe_record, select_fields, sources
 from .run import sha256, utc_now, write_json
 
 
@@ -43,8 +42,7 @@ def bind_reviewed(reviewed_path, fixture, directory):
         declaration["parameters"][key] = fixture[key]
     bound = directory / "bound.yaml"
     bound.write_text(yaml.safe_dump(declaration, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    load_scenario(bound)
-    return bound, declaration["parameters"]
+    return bound, declaration["parameters"], load_scenario(bound)
 
 
 def check_fixture(fixture):
@@ -248,6 +246,7 @@ def evidence_agrees(name, observations, records, params):
 
 
 def classify(steps, observations, records, params):
+    """Experimental audit of the externally pinned plan. Keep core outcomes intact."""
     result = dict.fromkeys(STEPS, UNKNOWN)
     for name in STEPS:
         native = steps.get(name, {}).get("status")
@@ -262,26 +261,13 @@ def classify(steps, observations, records, params):
     return result
 
 
-def checks_complete(bound, steps):
-    for declared in load_scenario(bound).steps:
-        expected = [("frontend", a.check) for a in declared.expect.frontend]
-        expected.extend(("response", a.check) for a in declared.expect.response)
-        if declared.request_asserted:
-            expected.append(("request", "request"))
-        actual = steps.get(declared.id, {}).get("checks", [])
-        if not all(c["ok"] is True for c in actual) or Counter(expected) != Counter(
-                (c["point"], c["check"]) for c in actual):
-            return False
-    return True
-
-
 def run(reviewed_path, fixture_path, directory):
     start, started = time.monotonic(), utc_now()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     fixture_bytes = fixture_path.read_bytes()
     fixture = strict_json(fixture_bytes.decode("utf-8"))
     check_fixture(fixture)
-    bound, params = bind_reviewed(reviewed_path, fixture, directory)
+    bound, params, plan = bind_reviewed(reviewed_path, fixture, directory)
     preflight_path = fixture_path.with_name("preflight.json")
     preflight_bytes = preflight_path.read_bytes()
     check_preflight(fixture, strict_json(preflight_bytes.decode("utf-8")), params)
@@ -305,24 +291,22 @@ def run(reviewed_path, fixture_path, directory):
         ui = ChannelEditUi(fixture["base_url"], fixture["channel_path"])
         auth = ChannelPageAuth(fixture["member_id"], fixture["storage_state"], logical_user="member")
         adapters = Adapters(auth, None, None, ui, InMemoryRecorder, None, MattermostNormalizer())
-        report = run_scenario(bound, adapters, projections=("e2e",))
+        report = _run_loaded_scenario(plan, adapters, projections=("e2e",), poll_config=PollConfig())
         domain, = report.domains
         steps = native_steps(domain)
-        for step in steps.values():
-            detail = step["reason"] or ""
-            step["reason"] = next((r.value for r in ActionFailureReason if r.value in detail), None)
         result.update(native_status=report.status, domain_status=domain.status, steps=steps, server_version=version)
+        result["checks_complete"] = checks_complete(plan, domain, STEPS)
         observations = export_observations(ui.observations)
         records = [safe_record(r) for r in domain.provider_recordings]
         result.update(observations=observations, recordings=records)
         facts = classify(steps, observations, records, params)
-        passed = (report.passed and tuple(steps) == STEPS and checks_complete(bound, steps)
+        passed = (report.passed and result["checks_complete"]
                   and [r["step"] for r in records] == ["send", "save"]
                   and all(facts[k] == ("COMPLETED" if k == "type_draft" else "PASS") for k in STEPS))
         result.update(obligations=facts, strict_pass=passed,
                       status="PASS" if passed else "FAIL" if "FAIL" in facts.values() else UNKNOWN)
-    except Exception as exc:
-        result["runner_error_type"] = type(exc).__name__
+    except Exception:
+        result["runner_error_type"] = "pilot_execution_error"
     integrity = (sha256(directory / "reviewed.yaml") == sha256(reviewed_path) == APPROVED_SHA256
                  and sha256(bound) == frozen["bound"] and sha256(fixture_path) == frozen["fixture"]
                  and sha256(preflight_path) == frozen["preflight"] and sources() == frozen["sources"])
@@ -333,6 +317,7 @@ def run(reviewed_path, fixture_path, directory):
     if any(c.get("value") and c["value"] in payload for c in fixture["storage_state"]["cookies"]
            if c["name"] in ("MMAUTHTOKEN", "MMCSRF")):
         result = {"status": UNKNOWN, "strict_pass": False, "export_error": "credential_reflection"}
+    result["verdict_scope"] = "experimental_page_audit"
     write_json(directory / "result.json", result)
     return result
 
@@ -343,7 +328,8 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path)
     args = parser.parse_args()
     result = run(args.scenario, args.fixture, args.output_dir)
-    print(json.dumps(select_fields(result, ("status", "native_status", "obligations", "runner_error_type"))))
+    print(json.dumps({"native": result.get("native_status"), "experimental_audit": result["status"],
+                      **select_fields(result, ("obligations", "runner_error_type"))}))
     return 0 if result["strict_pass"] else 1
 
 

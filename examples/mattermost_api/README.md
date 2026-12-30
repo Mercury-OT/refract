@@ -89,6 +89,14 @@ credentials cause export refusal. These omissions are not evidence of header
 absence, and the files are not automatically safe to publish. Do not serialize
 authenticator objects or upload the external evidence directory.
 
+The API runner, offline controls and page examples use the standard exporter's
+filtered step metadata and declaration links. Their **local evidence files**
+also retain separately selected observations. In particular, the API replay
+controls require the original run inputs and provider recordings, including
+business request and response bodies. These files must stay local even when
+step details have been filtered. For ordinary report sharing, review the
+[standard export profiles](../../docs/report-export.md).
+
 Record setup and investigation separately from business mapping, test harness and
 machine waiting. Report source lines by responsibility. Human active review time
 and unavailable AI token measurements remain unknown. Runtime comparisons share
@@ -120,7 +128,7 @@ python -B -m examples.mattermost_api.channel_message \
 
 The runner binds the three marked environment slots. To use an independently
 retained review copy, pass `--scenario` with its path. Check the native step
-results and the separate business verdict in the run output. A socket event or
+results and the separate experimental audit in the run output. A socket event or
 an API read alone cannot verify what the member saw after reopening the page.
 
 For the [same-text control](channel_message_same_text.yaml), create a separate
@@ -138,6 +146,26 @@ permalink. The page observation records the group count separately from the
 individual posts. Unidentified rows prevent a verified reread. The same-text
 control also requires the older post on both pages, the new ID absent on entry,
 and precisely one new row with the correct text after reentry.
+
+### Reading both page audits
+
+The CLI prints `native` for the Refract verdict and `experimental_audit`
+for the additional pilot decision. In the local file, `native_status`,
+`domain_status` and `steps` retain the core results. The keys `status`,
+`obligations` and `strict_pass` belong to the experimental audit, identified
+by `verdict_scope`. A successful audit requires a native pass. When a native
+report exists, `checks_complete` verifies every expected step and every
+declared position for these two single-attempt page plans. A second copy
+of one successful check cannot stand in for a different check of the same name.
+
+The pilots retain additional evidence about the physical route, browser
+context, frame, document change, timeline completeness and independently
+seeded post. The Scenario vocabulary cannot certify these as a group. The
+four-step audit reads the message and logical send request from its approved
+plan. The nine-step declaration is supplied externally. Its pilot retains
+the existing request and editor cross-checks until the pinned bytes can be
+reviewed alongside them. Changing the declaration requires a fresh approval
+and pin. These local checks do not redefine a core result.
 
 After independent verification, remove only the dedicated labeled resources:
 

@@ -456,7 +456,7 @@ def _require_live_response(response):
 def execute_api_step(scenario, step, *, api, state, recorder, resolve_request,
                      normalizer, auth=None, session=_NO_SESSION, poll_config=None,
                      now=None, sleep=None, bound_values=None, session_lease=None,
-                     object_state=None, projection="backend"):
+                     object_state=None, projection="backend", observed_types=None):
     """Execute a prepared explicit request (also reused by the e2e loop)."""
     if step.action == "request" and step.expect.frontend:
         raise CoreError.fixed("direct API action with UI assertions is not supported")
@@ -503,7 +503,7 @@ def execute_api_step(scenario, step, *, api, state, recorder, resolve_request,
         result.response_origin is not None and result.response_origin.timed_out))
     if terminal:
         apply_object_observation(result, step, object_state, projection=projection,
-            user=scenario.effective_user(step),
+            user=scenario.effective_user(step), observed_types=observed_types,
             session_generation=session_lease.generation if session_lease is not None else None,
             bound_values=bound_values, inputs=scenario.inputs, poll_config=poll_config,
             now=now, sleep=sleep)
@@ -511,7 +511,7 @@ def execute_api_step(scenario, step, *, api, state, recorder, resolve_request,
 
 
 def apply_object_observation(result, step, probe, *, projection, user,
-                             session_generation, bound_values=None, inputs=None,
+                             session_generation, observed_types, bound_values=None, inputs=None,
                              poll_config=None, now=None, sleep=None):
     """Keep response results and earlier snapshots when observation acquisition fails."""
     try:
@@ -519,22 +519,27 @@ def apply_object_observation(result, step, probe, *, projection, user,
         checks, skipped = object_observation.observe(
             step, probe, result.trace_id, projection=projection, user=user,
             session_generation=session_generation, observations=result.state_observations,
+            observed_types=set() if observed_types is None else observed_types,
             bound_values=bound_values, inputs=inputs, poll_result=result.object_poll,
             now=now, sleep=sleep)
-        if step.poll is not None:
-            for check in checks:
-                check.attempt_index = result.attempts - 1
-        result.checks.extend(checks)
-        result.skipped.extend(skipped)
-        if result.object_poll is not None and result.object_poll.outcome == "timeout":
-            result.status = FAILED
-            result.detail = "Object state observation deadline expired"
-        elif any(not check.ok for check in result.checks):
-            result.status = FAILED
-        elif result.checks and result.status == "COMPLETED":
-            result.status = PASSED
     except object_observation.ObservationError as exc:
         result.status, result.detail = ERROR, diagnostic(exc, "Object observation")
+        checks = exc.completed_checks
+    else:
+        result.skipped.extend(skipped)
+    if step.poll is not None:
+        for check in checks:
+            check.attempt_index = result.attempts - 1
+    result.checks.extend(checks)
+    if result.status == ERROR:
+        return
+    if result.object_poll is not None and result.object_poll.outcome == "timeout":
+        result.status = FAILED
+        result.detail = "Object state observation deadline expired"
+    elif any(not check.ok for check in result.checks):
+        result.status = FAILED
+    elif result.checks and result.status == "COMPLETED":
+        result.status = PASSED
 
 
 def run(scenario, *, auth, api, state, recorder, resolve_request, normalizer,
@@ -542,6 +547,7 @@ def run(scenario, *, auth, api, state, recorder, resolve_request, normalizer,
 
     recorder = ProtectedRecorder(recorder)
     step_results = []
+    observed_types = set()  # Shared across Flow nodes, local to this backend execution.
     prior_norms = {}
     flow = FlowState()
     sessions = SessionManager(scenario, auth)
@@ -613,7 +619,7 @@ def run(scenario, *, auth, api, state, recorder, resolve_request, normalizer,
             sr, norm = execute_api_step(scenario, prepared, api=api, state=state,
                 recorder=recorder, resolve_request=resolve_request, normalizer=normalizer,
                 session=lease.credentials, session_lease=lease, poll_config=poll_config, now=now, sleep=sleep,
-                bound_values=bound_values, object_state=object_state)
+                bound_values=bound_values, object_state=object_state, observed_types=observed_types)
             if step.action != "request" or step.expect.frontend:
                 sr.not_checked.append("UI actions/checks are outside backend projection")
             if step.object_id is not None:

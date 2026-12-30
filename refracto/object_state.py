@@ -19,6 +19,8 @@ from refracto.report import CheckResult, DeclaredCheck, ObjectPollResult
 class ObservationError(CoreError):
     """Safe, value-free failure of object-state evidence acquisition."""
 
+    completed_checks = ()
+
 
 def _indexed_assertions(step):
     # Preserve positions before filtering spans or grouping by object identity.
@@ -102,11 +104,20 @@ def _read(probe, query, observations):
     return snapshot
 
 
-def _compare(snapshot, comparisons, step_id):
+def _compare(snapshot, comparisons, observed_types, checks):
+    # This projection owns one probe. Only a validated, complete single hit
+    # for a field lookup establishes presence, even when its value mismatches.
+    key = (snapshot.source, snapshot.query.object)
+    if snapshot.objects and snapshot.query.fields:
+        observed_types.add(key)
+    step_id = snapshot.query.step_id
     observed = snapshot.objects[0].fields if snapshot.objects else {}
-    checks = []
+    missing_control = False
     for index, check, name, expected in comparisons:
         if check == declaration.ABSENT_CHECK:
+            if not snapshot.objects and key not in observed_types:
+                missing_control = True
+                continue
             ok = not snapshot.objects
             detail = "" if ok else "object is present"
         else:
@@ -115,7 +126,12 @@ def _compare(snapshot, comparisons, step_id):
         source = DeclaredCheck(step_id, "backend_state", index, check)
         checks.append(CheckResult("backend_state", check, ok, detail, step=step_id,
                                   declarations=(source,)))
-    return checks
+    if missing_control:
+        # Retain completed comparisons in this read, including any field
+        # mismatches on the same snapshot. Never publish earlier poll attempts.
+        error = ObservationError.fixed("Object absence requires a prior presence observation")
+        error.completed_checks = tuple(checks)
+        raise error
 
 
 def poll_metadata(step, config):
@@ -174,7 +190,7 @@ def _poll(read, metadata, now, sleep):
 
 
 def observe(step, probe, trace_id, *, projection, user, session_generation,
-            observations, bound_values=None, inputs=None, poll_result=None,
+            observations, observed_types, bound_values=None, inputs=None, poll_result=None,
             now=None, sleep=None):
     """Return terminal checks/skips and retain every valid core-owned snapshot."""
     selected = _indexed_assertions(step)
@@ -205,7 +221,7 @@ def observe(step, probe, trace_id, *, projection, user, session_generation,
                                      if check == declaration.CHECK})),
             )
             snapshot = _read(probe, query, observations)
-            checks.extend(_compare(snapshot, comparisons, step.id))
+            _compare(snapshot, comparisons, observed_types, checks)
         return checks
 
     return (read() if poll_result is None else _poll(read, poll_result, now, sleep)), []

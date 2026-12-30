@@ -932,6 +932,11 @@ truth or completeness of the adapter's normalization.
 | `object_field_equals` | `object`, `id`, `field`, `value` |
 | `object_absent` | `object`, `id` |
 
+Both span checks are existential. Each needs one matching observation.
+Two checks can match different spans. Neither establishes exact counts,
+absence, ordering or a parent relationship. An incomplete trace cannot
+establish that a call never happened.
+
 `span_attr` uses `>`, `>=`, `<`, `<=`, or `==`; ordering requires finite numeric
 operands, excluding booleans and numeric strings. Unsupported observed types
 cannot satisfy the check. Supported reference comparisons use equality. StateProbe remains separate
@@ -991,13 +996,28 @@ share this evaluation. Frontend mock execution and contract do not query storage
 and mark these declarations outside their checked scope.
 
 `object_absent` requires exactly the same business `object` and referenced `id`,
-with no `field` or `value`. It passes only when a valid, complete lookup returns
-zero objects; one object fails, and multiple objects remain an error. It is a
-backend-state check, not a UI absence check. The
+with no `field` or `value`. It checks backend state. A complete exact lookup
+that finds one object fails the check, even without a positive control.
+Multiple matches remain an error. **Zero matches require a prior positive
+control**. Without one the step reports ERROR and retains the empty snapshot.
+
+Core records a control when a complete backend-state `object_field_equals`
+lookup finds exactly one object with the requested ID. A missing or unequal
+field still fails its own assertion and still establishes existence. The
+control belongs to the current run, execution projection, object probe,
+exact `ObjectStateFacts.source` string and business object type. It follows
+actual read order and carries across users, includes and ordered Flow nodes.
+Backend and e2e cannot supply controls for each other. A response, UI row,
+span or absence-only lookup cannot establish the control.
+
+For deletion, first read the same ID. The
 [create/verify/delete example](examples/sqlite_records/scenarios/create_verify_delete.yaml)
 first confirms committed existence, then deletes the same observed ID and checks
 absence independently of the successful HTTP response. An always-empty probe
-cannot satisfy that preceding existence control.
+cannot satisfy that preceding existence control. To check a rejected creation,
+first observe a known object of the same type, then check the attempted ID.
+The positive control can have a different ID, so it cannot detect every
+mistyped ID or incorrect mapping.
 
 Absence-only queries use `fields=()` but must still perform the actual lookup.
 Mixed equality and absence checks for one object share one snapshot and the
@@ -1060,7 +1080,9 @@ Every attempt obtains a new snapshot and observation identity. All declared
 object conditions must hold in that one snapshot; facts from different attempts
 are not accumulated. Complete ordinary mismatches may be retried. Invalid,
 incomplete, ambiguous or wrong-identity facts and query errors terminate as
-ERROR immediately. A missing probe remains visible degradation. Evidence is
+ERROR immediately. An empty absence lookup without a positive control is
+also an immediate ERROR. Seeing the object during an absence-only retry
+does not establish that control. A missing probe remains visible degradation. Evidence is
 retained in `state_observations`; only the final object checks determine the
 object-condition result. A prior response or UI failure is never erased.
 

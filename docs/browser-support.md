@@ -551,6 +551,13 @@ Async collection is capped at 32 parent stacks; parsing also bounds frame counts
 and names. Deeper or unavailable relationships remain unsupported evidence, not
 permission to infer an origin from a matching request.
 
+For example, a search box may schedule its request on a debounce timer.
+Declaring `expect.request` on that input action then produces an error if
+there is no uniquely attributable request. Check the rendered result in a
+later UI observation, or use a separate request with its own backend-state
+evidence. Neither establishes that the input action sent a specific request.
+Waiting longer cannot supply missing attribution.
+
 A helper directly invoked by an action may retain that action's origin even if
 the application does not await it. This proves invocation ownership, not that
 the action waited for completion. Late observations retain their original

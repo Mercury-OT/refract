@@ -2,7 +2,6 @@
 
 import argparse
 import copy
-import dataclasses
 import hashlib
 import json
 import os
@@ -14,6 +13,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from refracto.declaration.loader import load_scenario
+from refracto.exporting import _domain
 from refracto.runner import run_scenario
 
 from .adapters import MattermostHttp, build_adapters, safe_headers, single_header, strict_json
@@ -90,6 +90,7 @@ def serialize_recording(record):
 
 
 def serialize_report(report):
+    """Use standard step filtering but retain separate local-only replay inputs."""
     return {
         "scenario_id": report.scenario_id, "status": report.status, "passed": report.passed,
         "selected": report.selected, "source_lookup": copy.deepcopy(report.source_lookup),
@@ -97,9 +98,7 @@ def serialize_report(report):
         "run_time": report.run_time, "run_time_source": report.run_time_source,
         "run_time_values": copy.deepcopy(report.run_time_values),
         "domains": [{
-            "projection": domain.projection, "status": domain.status, "passed": domain.passed,
-            "skipped": list(domain.skipped), "not_checked": list(domain.not_checked),
-            "steps": [dataclasses.asdict(step) for step in domain.steps],
+            **_domain(domain, None), "passed": domain.passed,
             "provider_recordings": [serialize_recording(record) for record in domain.provider_recordings],
         } for domain in report.domains],
         "export_omissions": ["credential and cookie headers", "authentication request/response bodies"],
@@ -145,8 +144,8 @@ def run_panel(*, scenarios_dir, approval, accounts_file, base_url, output_dir,
         if ping.status != 200 or not (observed_version == version or observed_version.startswith(version + ".")):
             raise ValueError("actual server version differs from the frozen version")
         write_json(suite / "server.json", {"observed_version": observed_version, "ping": health.events})
-    except Exception as exc:
-        write_json(suite / "environment-error.json", {"status": "ERROR", "error_type": type(exc).__name__,
+    except Exception:
+        write_json(suite / "environment-error.json", {"status": "ERROR", "error_type": "health_preflight",
                    "message": "Server version or health preflight failed; no Scenario execution started.",
                    "events": health.events, "ended_at": utc_now()})
         return suite, False
@@ -166,8 +165,8 @@ def run_panel(*, scenarios_dir, approval, accounts_file, base_url, output_dir,
                 report = run_scenario(Path(scenarios_dir) / filename, adapters,
                                       projections=("backend", "contract"))
                 artifact.update(report=serialize_report(report), status=report.status)
-            except Exception as exc:
-                artifact.update(status="ERROR", error_type=type(exc).__name__,
+            except Exception:
+                artifact.update(status="ERROR", error_type="pilot_runner",
                                 error="Pilot runner failed outside a completed native report.")
             artifact.update(ended_at=utc_now(), duration_seconds=time.perf_counter() - begin,
                             http_events=copy.deepcopy(client.events), http_count=client.request_count,

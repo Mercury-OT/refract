@@ -5,6 +5,14 @@ record, not a complete project changelog or a newly published package release.
 The development package version remains `0.1.0`; use the commit anchors below
 when identifying these Python interface changes.
 
+## Unreleased. Positive control for object absence
+
+An empty lookup alone can no longer pass `object_absent`. Add an earlier
+backend-state `object_field_equals` lookup that finds one object of the
+same type in the same run, execution projection and probe source. Prefer
+the same ID for deletion. No syntax or port changes are required. See the
+[revised contract](SCENARIO.md#business-object-state-observations).
+
 ## 2026-12-11. Execution error diagnostics
 
 Integration failures now identify an operation and a fixed category. Code
