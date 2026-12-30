@@ -39,6 +39,12 @@ absence for the same object share one snapshot and the union of fields needed
 by equality checks; absence alone sends `fields=()`. An empty field selection
 still requires a real lookup. The probe receives no expected values or checks.
 
+**Subsequent revision.** The [positive control rule](evidence-review-followup.md)
+supersedes the first row of this original matrix. A valid zero now passes
+only after a complete single hit on an object-field query of that type
+through the same probe and source label in this execution projection.
+Otherwise zero produces an execution ERROR. The remaining rows still apply.
+
 | Observation | Result |
 | --- | --- |
 | Valid complete lookup with zero matching objects | Absence check passes. |

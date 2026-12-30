@@ -212,18 +212,17 @@ def test_preflight_disagreements_are_rejected(defect):
         check_preflight(fixture, {**preflight, **changes[defect]}, params)
 
 
-def test_duplicate_observed_check_cannot_replace_a_required_check():
-    from examples.mattermost_api.channel_edit import checks_complete
-    from examples.mattermost_api.channel_message import CANONICAL, load_scenario
+def test_edit_audit_requires_completed_action_without_checks():
+    from types import SimpleNamespace
 
-    steps = {}
-    for step in load_scenario(CANONICAL).steps:
-        pairs = [("frontend", a.check) for a in step.expect.frontend]
-        pairs.extend(("response", a.check) for a in step.expect.response)
-        if step.request_asserted:
-            pairs.append(("request", "request"))
-        steps[step.id] = {"checks": [{"point": p, "check": c, "ok": True} for p, c in pairs]}
-    assert checks_complete(CANONICAL, steps)
-    checks = steps["reopen_channel"]["checks"]
-    checks[-1] = checks[0].copy()
-    assert not checks_complete(CANONICAL, steps)
+    from examples.mattermost_api.channel_audit import checks_complete
+    from refracto.declaration.model import Expect, Step
+    from refracto.report import DomainResult, StepResult
+
+    # A synthetic action only. The full reviewed edit input is held externally.
+    plan = SimpleNamespace(steps=[Step("type_draft", None, Expect(), action="fill")])
+    domain = DomainResult("e2e", [StepResult("type_draft", "COMPLETED")])
+    assert checks_complete(plan, domain, ("type_draft",))
+    for status in ("PASSED", "BLOCKED", "FAILED", "SKIPPED", "ERROR"):
+        domain.steps[0].status = status
+        assert not checks_complete(plan, domain, ("type_draft",))

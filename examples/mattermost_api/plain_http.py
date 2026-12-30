@@ -227,8 +227,8 @@ def test_s02_post_create_read(plain_case):
         assert not case.failed, "one or more ordinary HTTP checks failed"
     except AssertionError:
         raise
-    except Exception as error:
-        case.execution_error = type(error).__name__
+    except Exception:
+        case.execution_error = "comparison_execution_error"
         raise
 
 
@@ -272,6 +272,6 @@ def test_s04_nonmember_post_rejected(plain_case):
         assert not case.failed, "one or more ordinary HTTP checks failed"
     except AssertionError:
         raise
-    except Exception as error:
-        case.execution_error = type(error).__name__
+    except Exception:
+        case.execution_error = "comparison_execution_error"
         raise

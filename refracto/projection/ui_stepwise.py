@@ -224,34 +224,7 @@ def _validate_diagnostic_request(request, accepted_traces):
     _validate_diagnostic_identity(parts[1], accepted_traces, "trace")
 
 
-def _validate_evidence(result, permit, secret, accepted_tokens, seen_requests, seen_traces,
-                       mock_plan, consumed):
-    if type(result) is not ports.UiActionResult:
-        raise CoreTypeError.fixed("perform_step must return UiActionResult")
-    data = {k: getattr(permit, k) for k in (
-        "execution_id", "action_id", "step_id", "mode", "action", "target", "value", "object_id", "key", "file",
-        "user", "session_generation", "context_id")}
-    signed = hmac.new(secret, _signature_payload(data), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(permit.token, signed):
-        raise CoreError.fixed("action permit was modified")
-    if result.evidence is None:
-        if permit.action == "select_file":
-            raise CoreError.fixed("UI file selection requires selection evidence")
-        if permit.action == "hover":
-            raise CoreError.fixed("UI hover requires pointer delivery evidence")
-        if permit.action == "press":
-            raise CoreError.fixed("UI press requires key delivery evidence")
-        if permit.object_id is not None:
-            raise CoreError.fixed("scoped UI action requires object selection evidence")
-        return None
-    evidence = result.evidence
-    if type(evidence) is not ports.UiActionEvidence:
-        raise CoreTypeError.fixed("action evidence must be UiActionEvidence")
-    for name in ("execution_id", "action_id", "step_id", "mode", "user", "session_generation", "context_id"):
-        _require_equal(name, getattr(evidence, name), getattr(permit, name))
-    if evidence.permit_token in accepted_tokens:
-        raise CoreError.fixed("replayed action evidence")
-    _require_equal("permit token", evidence.permit_token, permit.token)
+def _validate_action_receipts(evidence, permit):
     file_selection = evidence.file_selection
     if permit.action != "select_file":
         if file_selection is not None:
@@ -298,23 +271,9 @@ def _validate_evidence(result, permit, secret, accepted_tokens, seen_requests, s
         if any(type(count) is not int or count != 1
                for count in (selection.object_matches, selection.control_matches)):
             raise CoreError.fixed("UI object and control selection must both be unique")
-    if type(evidence.traffic) is not list:
-        raise CoreTypeError.fixed("rendered and traffic must be dict/list")
-    if permit.action == "select_file" and (evidence.traffic or evidence.mock_recordings):
-        raise CoreError.fixed("UI file selection must not claim associated request traffic or consume mock fixtures")
-    if permit.action == "hover" and evidence.traffic:
-        raise CoreError.fixed("UI hover must not claim associated request traffic")
-    if permit.action == "press" and permit.key == "Escape" and evidence.traffic:
-        raise CoreError.fixed("UI Escape must not claim associated request traffic")
-    if (type(evidence.diagnostic_notes) is not list or any(
-            type(note) is not str or note not in {
-                "background diagnostics truncated", "background HTTP acquisition failed",
-                "background request body not represented"}
-            for note in evidence.diagnostic_notes)
-            or len(evidence.diagnostic_notes) > 3
-            or len(set(evidence.diagnostic_notes)) != len(evidence.diagnostic_notes)):
-        raise CoreError.fixed("unsupported browser diagnostic note")
-    _validate_rendered(evidence.rendered)
+
+
+def _validate_traffic(evidence, permit, seen_requests, seen_traces):
     local_requests, local_traces = set(), set()
     for traffic in evidence.traffic:
         if type(traffic) is not ports.UiTraffic:
@@ -369,6 +328,10 @@ def _validate_evidence(result, permit, secret, accepted_tokens, seen_requests, s
             _require_equal("mock response fixture pairing", resp.mock_fixture_id, traffic.mock_fixture_id)
         elif traffic.mock_fixture_id is not None or resp.mock_fixture_id is not None:
             raise CoreError.fixed("live traffic cannot carry mock evidence")
+    return local_requests, local_traces
+
+
+def _validate_diagnostics(evidence, permit, seen_requests, seen_traces, local_requests, local_traces):
     if type(evidence.diagnostic_outgoing) is not list or type(evidence.diagnostic_recorded) is not list:
         raise CoreTypeError.fixed("diagnostics must be lists")
     accepted_requests = seen_requests | local_requests
@@ -388,6 +351,9 @@ def _validate_evidence(result, permit, secret, accepted_tokens, seen_requests, s
             _native_trace(resp.request, resp)
             accepted_requests.add(key)
             local_requests.add(key)
+
+
+def _mock_consumption(evidence, permit, mock_plan, consumed):
     local_consumption = []
     if permit.mode == "mock":
         if type(evidence.mock_recordings) is not list:
@@ -425,6 +391,59 @@ def _validate_evidence(result, permit, secret, accepted_tokens, seen_requests, s
                                           step_id=permit.step_id, request_id=response.request_id))
     elif evidence.mock_recordings:
         raise CoreError.fixed("live evidence cannot contain mock recordings")
+    return local_consumption
+
+
+def _validate_evidence(result, permit, secret, accepted_tokens, seen_requests, seen_traces,
+                       mock_plan, consumed):
+    if type(result) is not ports.UiActionResult:
+        raise CoreTypeError.fixed("perform_step must return UiActionResult")
+    data = {k: getattr(permit, k) for k in (
+        "execution_id", "action_id", "step_id", "mode", "action", "target", "value", "object_id", "key", "file",
+        "user", "session_generation", "context_id")}
+    signed = hmac.new(secret, _signature_payload(data), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(permit.token, signed):
+        raise CoreError.fixed("action permit was modified")
+    if result.evidence is None:
+        if permit.action == "select_file":
+            raise CoreError.fixed("UI file selection requires selection evidence")
+        if permit.action == "hover":
+            raise CoreError.fixed("UI hover requires pointer delivery evidence")
+        if permit.action == "press":
+            raise CoreError.fixed("UI press requires key delivery evidence")
+        if permit.object_id is not None:
+            raise CoreError.fixed("scoped UI action requires object selection evidence")
+        return None
+    evidence = result.evidence
+    if type(evidence) is not ports.UiActionEvidence:
+        raise CoreTypeError.fixed("action evidence must be UiActionEvidence")
+    for name in ("execution_id", "action_id", "step_id", "mode", "user", "session_generation", "context_id"):
+        _require_equal(name, getattr(evidence, name), getattr(permit, name))
+    if evidence.permit_token in accepted_tokens:
+        raise CoreError.fixed("replayed action evidence")
+    _require_equal("permit token", evidence.permit_token, permit.token)
+    _validate_action_receipts(evidence, permit)
+    if type(evidence.traffic) is not list:
+        raise CoreTypeError.fixed("rendered and traffic must be dict/list")
+    if permit.action == "select_file" and (evidence.traffic or evidence.mock_recordings):
+        raise CoreError.fixed("UI file selection must not claim associated request traffic or consume mock fixtures")
+    if permit.action == "hover" and evidence.traffic:
+        raise CoreError.fixed("UI hover must not claim associated request traffic")
+    if permit.action == "press" and permit.key == "Escape" and evidence.traffic:
+        raise CoreError.fixed("UI Escape must not claim associated request traffic")
+    if (type(evidence.diagnostic_notes) is not list or any(
+            type(note) is not str or note not in {
+                "background diagnostics truncated", "background HTTP acquisition failed",
+                "background request body not represented"}
+            for note in evidence.diagnostic_notes)
+            or len(evidence.diagnostic_notes) > 3
+            or len(set(evidence.diagnostic_notes)) != len(evidence.diagnostic_notes)):
+        raise CoreError.fixed("unsupported browser diagnostic note")
+    _validate_rendered(evidence.rendered)
+    local_requests, local_traces = _validate_traffic(evidence, permit, seen_requests, seen_traces)
+    _validate_diagnostics(evidence, permit, seen_requests, seen_traces, local_requests, local_traces)
+    local_consumption = _mock_consumption(evidence, permit, mock_plan, consumed)
+    # Publish identities and consumption only after the entire action validates.
     accepted_tokens.add(permit.token)
     seen_requests.update(local_requests)
     seen_traces.update(local_traces)
@@ -502,6 +521,85 @@ def _before_context_error(scenario, projection, exc):
     ])
 
 
+def _preflight_files(scenario, api, ui, mode):
+    file_ops.preflight(scenario, api, capability=mode == "live", api_requests_only=True)
+    for step in scenario.steps:
+        if step.action == "select_file":
+            file_ops.require_browser_file(step.file)
+        elif step.action == "click" and step.request is not None and step.request.files is not None:
+            for asset in step.request.files.values():
+                file_ops.require_browser_file(asset)
+    for required, name in (
+            (any(step.action == "select_file" for step in scenario.steps), "supports_file_selection"),
+            (any(step.action != "request" and step.request is not None
+                 and step.request.files is not None for step in scenario.steps), "supports_file_requests")):
+        if required and (not isinstance(ui, ports.StepwiseUiDriver) or call_method(
+                "UI file capability", ui, name, mode) is not True):
+            raise CoreError.fixed("UI file capability not supported")
+
+
+def _preflight_actions(scenario, ui, mode):
+    for step in scenario.steps:
+        object_state_declaration.require_poll(step)
+        if step.action == "hover":
+            if (type(step.target) is not str or not step.target.strip()
+                    or step.value is not None or step.key is not None
+                    or step.duration is not None or step.object_id is not None
+                    or step.poll is not None or step.request is not None
+                    or step.request_asserted or step.expect.response or step.expect.backend_state):
+                raise CoreError.fixed("UI hover requires a literal target and UI expectations only")
+        if step.action == "press":
+            if (type(step.key) is not str or step.key not in ("Enter", "Escape")
+                    or type(step.target) is not str or not step.target.strip()
+                    or step.value is not None or step.duration is not None
+                    or step.object_id is not None or step.poll is not None):
+                raise CoreError.fixed("UI press requires a literal target and Enter or Escape key only")
+            if step.key == "Escape" and (step.request is not None or step.request_asserted
+                                        or step.expect.response or step.expect.backend_state):
+                raise CoreError.fixed("UI Escape requires UI expectations only")
+        elif step.key is not None:
+            raise CoreError.fixed("key is only supported on press steps")
+    if any(step.action == "hover" for step in scenario.steps):
+        if (not isinstance(ui, ports.StepwiseUiDriver) or call_method(
+                "UI hover", ui, "supports_hover", mode) is not True):
+            raise CoreError.fixed("UI hover capability not supported")
+    for key in dict.fromkeys(step.key for step in scenario.steps if step.action == "press"):
+        if (not isinstance(ui, ports.StepwiseUiDriver) or call_method(
+                "UI key press", ui, "supports_key_press", mode, key) is not True):
+            raise CoreError.fixed("UI key press capability not supported")
+
+
+def _preflight_requests(scenario, mode, api, resolve_request):
+    for step in scenario.steps:
+        if step.action == "request" and mode == "mock":
+            raise CoreError.fixed("frontend direct API actions are not supported")
+        if step.action == "request" and (api is None or resolve_request is None):
+            raise CoreError.fixed("explicit API action requires ApiDriver and request mapping")
+        if step.action == "request" and step.expect.frontend:
+            raise CoreError.fixed("direct API action with UI assertions is not supported")
+        if step.expect.backend_state and step.request is None:
+            raise CoreError.fixed("requestless state observation has no correlation source")
+        if step.poll is not None and step.action != "request":
+            raise CoreError.fixed("polling UI actions is not supported")
+        if step.action == "wait" and step.request is not None:
+            raise CoreError.fixed("wait cannot claim request evidence without an action origin")
+
+
+def _select_primary(step, evidence):
+    matches = [t for t in evidence.traffic
+               if t.request.method == step.request.method
+               and t.request.path == step.request.path]
+    if len(matches) > 1 and step.request.query is not None:
+        expected_query = wire_query(step.request.query)
+        matches = [t for t in matches if t.request.query == expected_query]
+    if len(matches) > 1 and step.request.headers:
+        matches = [t for t in matches if header_ops.match_headers(
+            step.request.headers, t.response.request_header_items)]
+    if len(matches) != 1:
+        raise CoreError.fixed("declared UI request missing or ambiguous among associated traffic")
+    return matches[0]
+
+
 def run(scenario, *, ui, normalizer, auth, eval_frontend, eval_request_shape,
         projection="frontend", mode="mock", eval_response=None, state=None,
         recorder=None, api=None, resolve_request=None, poll_config=None,
@@ -512,48 +610,8 @@ def run(scenario, *, ui, normalizer, auth, eval_frontend, eval_request_shape,
                    for s in scenario.steps)
     try:
         ensure_bound_run_values(scenario)
-        file_ops.preflight(scenario, api, capability=mode == "live", api_requests_only=True)
-        for step in scenario.steps:
-            if step.action == "select_file":
-                file_ops.require_browser_file(step.file)
-            elif step.action == "click" and step.request is not None and step.request.files is not None:
-                for asset in step.request.files.values():
-                    file_ops.require_browser_file(asset)
-        for required, name in (
-                (any(step.action == "select_file" for step in scenario.steps), "supports_file_selection"),
-                (any(step.action != "request" and step.request is not None
-                     and step.request.files is not None for step in scenario.steps), "supports_file_requests")):
-            if required and (not isinstance(ui, ports.StepwiseUiDriver) or call_method(
-                    "UI file capability", ui, name, mode) is not True):
-                raise CoreError.fixed("UI file capability not supported")
-        for step in scenario.steps:
-            object_state_declaration.require_poll(step)
-            if step.action == "hover":
-                if (type(step.target) is not str or not step.target.strip()
-                        or step.value is not None or step.key is not None
-                        or step.duration is not None or step.object_id is not None
-                        or step.poll is not None or step.request is not None
-                        or step.request_asserted or step.expect.response or step.expect.backend_state):
-                    raise CoreError.fixed("UI hover requires a literal target and UI expectations only")
-            if step.action == "press":
-                if (type(step.key) is not str or step.key not in ("Enter", "Escape")
-                        or type(step.target) is not str or not step.target.strip()
-                        or step.value is not None or step.duration is not None
-                        or step.object_id is not None or step.poll is not None):
-                    raise CoreError.fixed("UI press requires a literal target and Enter or Escape key only")
-                if step.key == "Escape" and (step.request is not None or step.request_asserted
-                                            or step.expect.response or step.expect.backend_state):
-                    raise CoreError.fixed("UI Escape requires UI expectations only")
-            elif step.key is not None:
-                raise CoreError.fixed("key is only supported on press steps")
-        if any(step.action == "hover" for step in scenario.steps):
-            if (not isinstance(ui, ports.StepwiseUiDriver) or call_method(
-                    "UI hover", ui, "supports_hover", mode) is not True):
-                raise CoreError.fixed("UI hover capability not supported")
-        for key in dict.fromkeys(step.key for step in scenario.steps if step.action == "press"):
-            if (not isinstance(ui, ports.StepwiseUiDriver) or call_method(
-                    "UI key press", ui, "supports_key_press", mode, key) is not True):
-                raise CoreError.fixed("UI key press capability not supported")
+        _preflight_files(scenario, api, ui, mode)
+        _preflight_actions(scenario, ui, mode)
         sessions = SessionManager(scenario, auth)
         sessions.preflight()
         if needs_ui and (not isinstance(ui, ports.StepwiseUiDriver)
@@ -565,19 +623,7 @@ def run(scenario, *, ui, normalizer, auth, eval_frontend, eval_request_shape,
                 raise CoreError.fixed("UI object targeting capability not supported")
         if mode == "mock":
             _validate_mock_plan(mock_plan)
-        for step in scenario.steps:
-            if step.action == "request" and mode == "mock":
-                raise CoreError.fixed("frontend direct API actions are not supported")
-            if step.action == "request" and (api is None or resolve_request is None):
-                raise CoreError.fixed("explicit API action requires ApiDriver and request mapping")
-            if step.action == "request" and step.expect.frontend:
-                raise CoreError.fixed("direct API action with UI assertions is not supported")
-            if step.expect.backend_state and step.request is None:
-                raise CoreError.fixed("requestless state observation has no correlation source")
-            if step.poll is not None and step.action != "request":
-                raise CoreError.fixed("polling UI actions is not supported")
-            if step.action == "wait" and step.request is not None:
-                raise CoreError.fixed("wait cannot claim request evidence without an action origin")
+        _preflight_requests(scenario, mode, api, resolve_request)
         retained_plan = copy.deepcopy(mock_plan) if mode == "mock" else None
         mock_queue = ports.MockResponseQueue(copy.deepcopy(retained_plan)) if mode == "mock" else None
     except Exception as exc:
@@ -585,6 +631,7 @@ def run(scenario, *, ui, normalizer, auth, eval_frontend, eval_request_shape,
 
     secret, execution_id = secrets.token_bytes(32), secrets.token_hex(16)
     accepted_tokens, seen_requests, seen_traces = set(), set(), set()
+    observed_types = set()  # One probe per execution, shared by API and live UI across Flow nodes.
     consumed, results, recordings, prior = [], [], [], {}
     flow = FlowState()
     contexts = {}
@@ -656,7 +703,7 @@ def run(scenario, *, ui, normalizer, auth, eval_frontend, eval_request_shape,
                         recorder=_VerifiedRecorder(recorder, recordings), resolve_request=resolve_request,
                         normalizer=normalizer, poll_config=poll_config,
                         now=now, sleep=sleep, bound_values=bound,
-                        object_state=object_state, projection=projection,
+                        object_state=object_state, projection=projection, observed_types=observed_types,
                     )
                     recordings = _VerifiedRecorder(recorder, recordings).responses()
                     # API and UI share one run-level evidence namespace. This
@@ -698,18 +745,7 @@ def run(scenario, *, ui, normalizer, auth, eval_frontend, eval_request_shape,
                               for a in step.expect.frontend]
                     skipped, not_checked, trace_id = [], list(evidence.diagnostic_notes) if evidence else [], None
                     if step.request is not None:
-                        matches = [t for t in evidence.traffic
-                                   if t.request.method == step.request.method
-                                   and t.request.path == step.request.path]
-                        if len(matches) > 1 and step.request.query is not None:
-                            expected_query = wire_query(step.request.query)
-                            matches = [t for t in matches if t.request.query == expected_query]
-                        if len(matches) > 1 and step.request.headers:
-                            matches = [t for t in matches if header_ops.match_headers(
-                                step.request.headers, t.response.request_header_items)]
-                        if len(matches) != 1:
-                            raise CoreError.fixed("declared UI request missing or ambiguous among associated traffic")
-                        selected = matches[0]
+                        selected = _select_primary(step, evidence)
                         checks.append(eval_request_shape(step.request, [selected.request],
                             request_header_items=selected.response.request_header_items))
                         protected = copy.deepcopy(selected.response)
@@ -742,7 +778,7 @@ def run(scenario, *, ui, normalizer, auth, eval_frontend, eval_request_shape,
                                     trace_id=trace_id, not_checked=not_checked)
                     if mode == "live":
                         backend_proj.apply_object_observation(
-                            sr, step, object_state, projection=projection, user=user,
+                            sr, step, object_state, projection=projection, user=user, observed_types=observed_types,
                             session_generation=lease.generation, bound_values=bound,
                             inputs=scenario.inputs, poll_config=poll_config, now=now, sleep=sleep)
             except Exception as exc:

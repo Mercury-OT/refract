@@ -577,6 +577,175 @@ def _parse_parameters(parameters, *, flow_keys=None):
     return parameters
 
 
+def _action_fields(item, action):
+    allowed = ({"target"} if action in ("open", "click", "hover") else
+               {"target", "value"} if action == "fill" else
+               {"target", "key"} if action == "press" else
+               {"target", "file"} if action == "select_file" else
+               {"duration"} if action == "wait" else set())
+    if ((set(item) & {"target", "key", "value", "file", "duration"}) - allowed) or not allowed <= set(item):
+        raise DeclarationError(f"{action}: wrong action fields; required {sorted(allowed)}")
+    target = _string(item["target"], "target") if "target" in item else None
+    file_descriptor = None
+    if action == "select_file":
+        from refracto.files import descriptors
+        try:
+            file_descriptor = descriptors({"file": item["file"]})["file"]
+        except ValueError as exc:
+            raise DeclarationError(str(exc)) from None
+    key = item.get("key")
+    if action == "press" and (type(key) is not str or key not in ("Enter", "Escape")):
+        raise DeclarationError("press key must be the literal string Enter or Escape")
+    return target, file_descriptor, key
+
+
+def _poll_policies(item, action, request, expect):
+    poll = None
+    if "poll" in item:
+        p = _mapping(item["poll"], {"on_timeout"}, "poll")
+        if (action != "request" or request.method != "GET" or not expect.response
+                or request.file_descriptors is not None):
+            raise DeclarationError("poll requires do.request GET and response stop assertions")
+        policy = p.get("on_timeout", "FAIL")
+        if policy not in vocab.POLL_ON_TIMEOUT:
+            raise DeclarationError("poll.on_timeout must be FAIL or SKIP")
+        poll = PollPolicy(policy)
+    object_poll = None
+    if "object_poll" in item:
+        policy = _mapping(item["object_poll"], {"on_timeout"}, "object_poll")
+        if set(policy) != {"on_timeout"} or policy["on_timeout"] != "FAIL":
+            raise DeclarationError("object_poll requires exactly on_timeout: FAIL")
+        object_poll = PollPolicy("FAIL")
+    return poll, object_poll
+
+
+def _load_leaf(item, users, execution_ids, declared_parameters, prior, source_path):
+    """Read one non-include step without publishing it to later references."""
+    user = _step_user(item, users)
+    _mapping(item, {"id", "do", "target", "key", "object_id", "value", "file", "duration", "expect", "poll", "object_poll", "on_failure", "user", "session"}, "step")
+    if "session" in item and (type(item["session"]) is not str or item["session"] != "new"):
+        raise DeclarationError("session must be the literal string new; omit it to reuse")
+    if "on_failure" in item and (type(item["on_failure"]) is not str or item["on_failure"] != "stop"):
+        raise DeclarationError("on_failure must be the literal string stop; omit it to continue")
+    sid = _string(item.get("id"), "step.id")
+    if sid in execution_ids:
+        raise DeclarationError(f"step id {sid!r} is duplicated")
+    bindings = []
+    action = item.get("do")
+    request = None
+    if isinstance(action, dict):
+        _mapping(action, {"request"}, "do")
+        if set(action) != {"request"}:
+            raise DeclarationError("do mapping must contain only request")
+        request = _request(action["request"], declared_parameters, prior, bindings, "do.request")
+        if request.file_descriptors is not None:
+            request._file_base = Path(source_path).parent if source_path is not None else None
+        action = "request"
+    elif action not in ("open", "click", "fill", "press", "hover", "select_file", "wait"):
+        raise DeclarationError("do must be open/click/fill/press/hover/select_file/wait or a request mapping")
+    target, file_descriptor, key = _action_fields(item, action)
+    object_id = None
+    if "object_id" in item:
+        if action != "click":
+            raise DeclarationError("object_id is only supported on click steps")
+        raw_id = item["object_id"]
+        object_id = _reference(raw_id, declared_parameters, prior, bindings, "object_id")
+        if object_id is None:
+            object_id = raw_id
+        _validate_object_id(object_id, declared_parameters)
+    value = _data(item.get("value"), declared_parameters, prior, bindings, "value")
+    duration = item.get("duration")
+    if action == "wait" and (type(duration) is not int or duration < 0):
+        raise DeclarationError("duration must be a non-negative integer in milliseconds")
+    exp = _mapping(item.get("expect", {}), {"request", "ui", "response", "backend_state"}, "expect")
+    if action == "select_file" and set(exp) - {"ui"}:
+        raise DeclarationError("select_file supports only UI expectations")
+    if action == "hover" and set(exp) - {"ui"}:
+        raise DeclarationError("hover supports only UI expectations; request evidence is unsupported")
+    if action == "press" and key == "Escape" and set(exp) - {"ui"}:
+        raise DeclarationError("Escape supports only UI expectations; request evidence is unsupported")
+    request_asserted = "request" in exp
+    if request_asserted:
+        if action == "request":
+            raise DeclarationError("do.request must not also declare expect.request")
+        if action == "wait":
+            raise DeclarationError("wait has no action/request correlation; expect.request is unsupported")
+        request = _request(exp["request"], declared_parameters, prior, bindings, "expect.request",
+                           allow_files=action == "click")
+        if request.file_descriptors is not None:
+            request._file_base = Path(source_path).parent if source_path is not None else None
+    expect = Expect(
+        frontend=_assertions("frontend", exp.get("ui", []), declared_parameters, prior, bindings),
+        response=_assertions("response", exp.get("response", []), declared_parameters, prior, bindings),
+        backend_state=_assertions("backend_state", exp.get("backend_state", []), declared_parameters, prior, bindings),
+    )
+    _response_constraints(expect.response)
+    if expect.response and request is None:
+        raise DeclarationError("response assertions require a declared request")
+    poll, object_poll = _poll_policies(item, action, request, expect)
+    step = Step(sid, request, expect, bindings, poll, action, target, value, duration, request_asserted,
+                on_failure=item.get("on_failure", "continue"), user=user, session=item.get("session"),
+                object_id=object_id, key=key, object_poll=object_poll, file_descriptor=file_descriptor,
+                _file_base=Path(source_path).parent if file_descriptor is not None and source_path is not None else None)
+    try:
+        object_state.require_poll(step, lambda node: _known(node, declared_parameters), unknown=(UNKNOWN, STRING))
+    except ValueError as exc:
+        raise DeclarationError(str(exc)) from None
+    return step
+
+
+def _assertion_count(step):
+    return (int(step.request_asserted) + len(step.expect.frontend)
+            + len(step.expect.response) + len(step.expect.backend_state))
+
+
+def _result_aliases(raw, prior):
+    results = raw.get("results", {})
+    if not isinstance(results, dict):
+        raise DeclarationError("results must be a unique-key mapping")
+    aliases = {}
+    for name, alias in results.items():
+        _string(name, "result name")
+        _mapping(alias, {"from_step", "response_field"}, "result source")
+        source = _string(alias.get("from_step"), "result source.from_step")
+        field = _string(alias.get("response_field"), "result source.response_field")
+        if source not in prior or prior[source].request is None:
+            raise DeclarationError("result source must be an authored local request-bearing step")
+        aliases[name] = ResultSource(source, field)
+    return aliases
+
+
+def _flow_writes(raw, flow_keys, declared_parameters, prior):
+    writes = {}
+    if "write_flow" in raw:
+        declared_writes = raw["write_flow"]
+        if type(declared_writes) is not dict or not declared_writes:
+            raise DeclarationError("write_flow must be a nonempty mapping")
+        for key, source in declared_writes.items():
+            if key not in flow_keys:
+                raise DeclarationError("write_flow target must name a declared Flow parameter")
+            if type(source) is not dict:
+                raise DeclarationError("write_flow source must be a supported reference")
+            if set(source) in ({"from_flow"}, {"from_parameter"}):
+                writes[key] = _reference(source, declared_parameters, prior, [], "write_flow source")
+            elif set(source) == {"from_step", "response_field"}:
+                sid = _string(source["from_step"], "write_flow source step")
+                field = _string(source["response_field"], "write_flow response field")
+                if sid not in prior or prior[sid].request is None:
+                    raise DeclarationError("write_flow response source must name an authored local request-bearing step")
+                writes[key] = ResultSource(sid, field)
+            elif set(source) == {"from_step", "result"}:
+                sid = _string(source["from_step"], "write_flow include step")
+                name = _string(source["result"], "write_flow result")
+                exported = prior.include_results.get(sid, {})
+                if name not in exported:
+                    raise DeclarationError("write_flow result source must name an included Scenario's declared result")
+                writes[key] = exported[name]
+            else:
+                raise DeclarationError("write_flow source must be a supported reference")
+    return writes
+
+
 def _load_document(raw, *, dependencies=None, source_hash=None, flow_keys=None,
                    allow_write_flow=False, source_path=None) -> Scenario:
     allowed = {"schema_version", "scenario", "description", "users", "parameters", "grid", "steps", "results"}
@@ -627,7 +796,7 @@ def _load_document(raw, *, dependencies=None, source_hash=None, flow_keys=None,
                         raise DeclarationError("expanded step ID collision")
                     steps.append(step)
                     execution_ids.add(step.id)
-                    assertion_count += int(step.request_asserted) + len(step.expect.frontend) + len(step.expect.response) + len(step.expect.backend_state)
+                    assertion_count += _assertion_count(step)
                 source_lookup.update(sources)
                 prior.include_results[sid] = {
                     name: ResultSource(f"{sid}/{alias.from_step}", alias.response_field)
@@ -635,158 +804,20 @@ def _load_document(raw, *, dependencies=None, source_hash=None, flow_keys=None,
                 if len(steps) > 1000:
                     raise DeclarationError("composition exceeds 1000 expanded leaves")
                 continue
-        user = _step_user(item, users)
-        _mapping(item, {"id", "do", "target", "key", "object_id", "value", "file", "duration", "expect", "poll", "object_poll", "on_failure", "user", "session"}, "step")
-        if "session" in item and (type(item["session"]) is not str or item["session"] != "new"):
-            raise DeclarationError("session must be the literal string new; omit it to reuse")
-        if "on_failure" in item and (type(item["on_failure"]) is not str or item["on_failure"] != "stop"):
-            raise DeclarationError("on_failure must be the literal string stop; omit it to continue")
-        sid = _string(item.get("id"), "step.id")
-        if sid in execution_ids:
-            raise DeclarationError(f"step id {sid!r} is duplicated")
-        bindings = []
-        action = item.get("do")
-        request = None
-        if isinstance(action, dict):
-            _mapping(action, {"request"}, "do")
-            if set(action) != {"request"}:
-                raise DeclarationError("do mapping must contain only request")
-            request = _request(action["request"], declared_parameters, prior, bindings, "do.request")
-            if request.file_descriptors is not None:
-                request._file_base = Path(source_path).parent if source_path is not None else None
-            action = "request"
-        elif action not in ("open", "click", "fill", "press", "hover", "select_file", "wait"):
-            raise DeclarationError("do must be open/click/fill/press/hover/select_file/wait or a request mapping")
-        allowed = ({"target"} if action in ("open", "click", "hover") else
-                   {"target", "value"} if action == "fill" else
-                   {"target", "key"} if action == "press" else
-                   {"target", "file"} if action == "select_file" else
-                   {"duration"} if action == "wait" else set())
-        if ((set(item) & {"target", "key", "value", "file", "duration"}) - allowed) or not allowed <= set(item):
-            raise DeclarationError(f"{action}: wrong action fields; required {sorted(allowed)}")
-        target = _string(item["target"], "target") if "target" in item else None
-        file_descriptor = None
-        if action == "select_file":
-            from refracto.files import descriptors
-            try:
-                file_descriptor = descriptors({"file": item["file"]})["file"]
-            except ValueError as exc:
-                raise DeclarationError(str(exc)) from None
-        key = item.get("key")
-        if action == "press" and (type(key) is not str or key not in ("Enter", "Escape")):
-            raise DeclarationError("press key must be the literal string Enter or Escape")
-        object_id = None
-        if "object_id" in item:
-            if action != "click":
-                raise DeclarationError("object_id is only supported on click steps")
-            raw_id = item["object_id"]
-            object_id = _reference(raw_id, declared_parameters, prior, bindings, "object_id")
-            if object_id is None:
-                object_id = raw_id
-            _validate_object_id(object_id, declared_parameters)
-        value = _data(item.get("value"), declared_parameters, prior, bindings, "value")
-        duration = item.get("duration")
-        if action == "wait" and (type(duration) is not int or duration < 0):
-            raise DeclarationError("duration must be a non-negative integer in milliseconds")
-        exp = _mapping(item.get("expect", {}), {"request", "ui", "response", "backend_state"}, "expect")
-        if action == "select_file" and set(exp) - {"ui"}:
-            raise DeclarationError("select_file supports only UI expectations")
-        if action == "hover" and set(exp) - {"ui"}:
-            raise DeclarationError("hover supports only UI expectations; request evidence is unsupported")
-        if action == "press" and key == "Escape" and set(exp) - {"ui"}:
-            raise DeclarationError("Escape supports only UI expectations; request evidence is unsupported")
-        request_asserted = "request" in exp
-        if request_asserted:
-            if action == "request":
-                raise DeclarationError("do.request must not also declare expect.request")
-            if action == "wait":
-                raise DeclarationError("wait has no action/request correlation; expect.request is unsupported")
-            request = _request(exp["request"], declared_parameters, prior, bindings, "expect.request",
-                               allow_files=action == "click")
-            if request.file_descriptors is not None:
-                request._file_base = Path(source_path).parent if source_path is not None else None
-        expect = Expect(
-            frontend=_assertions("frontend", exp.get("ui", []), declared_parameters, prior, bindings),
-            response=_assertions("response", exp.get("response", []), declared_parameters, prior, bindings),
-            backend_state=_assertions("backend_state", exp.get("backend_state", []), declared_parameters, prior, bindings),
-        )
-        _response_constraints(expect.response)
-        if expect.response and request is None:
-            raise DeclarationError("response assertions require a declared request")
-        poll = None
-        if "poll" in item:
-            p = _mapping(item["poll"], {"on_timeout"}, "poll")
-            if (action != "request" or request.method != "GET" or not expect.response
-                    or request.file_descriptors is not None):
-                raise DeclarationError("poll requires do.request GET and response stop assertions")
-            policy = p.get("on_timeout", "FAIL")
-            if policy not in vocab.POLL_ON_TIMEOUT:
-                raise DeclarationError("poll.on_timeout must be FAIL or SKIP")
-            poll = PollPolicy(policy)
-        object_poll = None
-        if "object_poll" in item:
-            policy = _mapping(item["object_poll"], {"on_timeout"}, "object_poll")
-            if set(policy) != {"on_timeout"} or policy["on_timeout"] != "FAIL":
-                raise DeclarationError("object_poll requires exactly on_timeout: FAIL")
-            object_poll = PollPolicy("FAIL")
-        step = Step(sid, request, expect, bindings, poll, action, target, value, duration, request_asserted,
-                    on_failure=item.get("on_failure", "continue"), user=user, session=item.get("session"),
-                    object_id=object_id, key=key, object_poll=object_poll, file_descriptor=file_descriptor,
-                    _file_base=Path(source_path).parent if file_descriptor is not None and source_path is not None else None)
-        try:
-            object_state.require_poll(step, lambda node: _known(node, declared_parameters), unknown=(UNKNOWN, STRING))
-        except ValueError as exc:
-            raise DeclarationError(str(exc)) from None
+        step = _load_leaf(item, users, execution_ids, declared_parameters, prior, source_path)
         steps.append(step)
-        reference_bindings.update({binding.placeholder: binding for binding in bindings})
-        execution_ids.add(sid)
-        prior[sid] = step
+        reference_bindings.update({binding.placeholder: binding for binding in step.bind})
+        execution_ids.add(step.id)
+        prior[step.id] = step
         if source_hash is not None:
-            source_lookup[sid] = {"scenario_id": scenario_id, "step_id": sid,
-                                  "include_step_id": None, "sha256": source_hash,
-                                  "source_user": user, "effective_user": user}
-        assertion_count += int(request_asserted) + len(expect.frontend) + len(expect.response) + len(expect.backend_state)
+            source_lookup[step.id] = {"scenario_id": scenario_id, "step_id": step.id,
+                                      "include_step_id": None, "sha256": source_hash,
+                                      "source_user": step.user, "effective_user": step.user}
+        assertion_count += _assertion_count(step)
     if not assertion_count:
         raise DeclarationError("Scenario must contain at least one effective assertion")
-    results = raw.get("results", {})
-    if not isinstance(results, dict):
-        raise DeclarationError("results must be a unique-key mapping")
-    aliases = {}
-    for name, alias in results.items():
-        _string(name, "result name")
-        _mapping(alias, {"from_step", "response_field"}, "result source")
-        source = _string(alias.get("from_step"), "result source.from_step")
-        field = _string(alias.get("response_field"), "result source.response_field")
-        if source not in prior or prior[source].request is None:
-            raise DeclarationError("result source must be an authored local request-bearing step")
-        aliases[name] = ResultSource(source, field)
-    writes = {}
-    if "write_flow" in raw:
-        declared_writes = raw["write_flow"]
-        if type(declared_writes) is not dict or not declared_writes:
-            raise DeclarationError("write_flow must be a nonempty mapping")
-        for key, source in declared_writes.items():
-            if key not in flow_keys:
-                raise DeclarationError("write_flow target must name a declared Flow parameter")
-            if type(source) is not dict:
-                raise DeclarationError("write_flow source must be a supported reference")
-            if set(source) in ({"from_flow"}, {"from_parameter"}):
-                writes[key] = _reference(source, declared_parameters, prior, [], "write_flow source")
-            elif set(source) == {"from_step", "response_field"}:
-                sid = _string(source["from_step"], "write_flow source step")
-                field = _string(source["response_field"], "write_flow response field")
-                if sid not in prior or prior[sid].request is None:
-                    raise DeclarationError("write_flow response source must name an authored local request-bearing step")
-                writes[key] = ResultSource(sid, field)
-            elif set(source) == {"from_step", "result"}:
-                sid = _string(source["from_step"], "write_flow include step")
-                name = _string(source["result"], "write_flow result")
-                exported = prior.include_results.get(sid, {})
-                if name not in exported:
-                    raise DeclarationError("write_flow result source must name an included Scenario's declared result")
-                writes[key] = exported[name]
-            else:
-                raise DeclarationError("write_flow source must be a supported reference")
+    aliases = _result_aliases(raw, prior)
+    writes = _flow_writes(raw, flow_keys, declared_parameters, prior)
     result = Scenario(scenario_id, grid, "", [], [Input(k, v) for k, v in parameters.items()], description, steps,
                       source_lookup=source_lookup, parameter_origins=parameter_origins,
                       include_dependencies={key: {"path": value[2], "sha256": value[1]}

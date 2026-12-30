@@ -23,8 +23,9 @@ The probe receives the object identity and requested fields, never expected
 values or the Scenario. Core checks its returned facts. The original Scenario
 has no waiting policy: each step uses one observation per exact object ID.
 Absence requests no fields, but still executes a real SELECT
-for that ID. Zero objects proves absence in this reviewed source, one surviving
-object fails the assertion, and incomplete or failed acquisition is an error.
+for that ID. The earlier field lookup supplies the required positive control
+for this source and type. Zero matches without a control is an error.
+One surviving object fails the assertion. Incomplete or failed acquisition is an error.
 The probe does not change data and cannot reuse the API writer's uncommitted
 transaction. The [original create/read example](scenarios/create_and_verify_storage.yaml)
 also demonstrates checking code and name together in one snapshot.

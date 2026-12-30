@@ -92,8 +92,12 @@ integration above or the existing trace-based `StateProbe`.
 
 The [delete example](../examples/sqlite_records/scenarios/create_verify_delete.yaml)
 uses `object_absent` for the same observed ID after confirming existence and
-deleting it. Only a complete zero-match read passes. Query failures and incomplete
-reads are errors, not absence; retained objects fail the check. Absence has the
+deleting it. Before a zero-match read can pass, `object_field_equals` must
+have located an object of this type in the same run, projection and probe
+source. For a rejected creation, use a known record for the control and
+the attempted ID for the absence check. Verify that ID separately. A missing
+control, failed query or incomplete read yields ERROR. A surviving object
+fails the check. Absence has the
 scope of the reviewed storage mapping, not every cache or a permission-filtered
 list. No storage queries or connection details enter the Scenario.
 
@@ -169,6 +173,17 @@ product envelope, bare JSON, or an empty 204 response; the adapter must convert
 all of those into a truthful `NormalizedResponse`. In this example, bare JSON
 becomes the normalized field map, while 204 becomes `succeeded=True` with
 `fields={}`.
+
+Use `status_equals` for a required HTTP outcome and check the business
+fields that distinguish it. For example, a 200 response can still carry
+a rejection code. `success` and `failure` use the adapter's normalized
+classification. Test that mapping with independently specified samples.
+Use `status_in` only when the contract allows every listed response.
+
+When a rule requires an exact result, choose controlled inputs with a
+reviewed expected value. If a test only compares two dynamic observations,
+record which part of the rule remains unchecked. Two outputs can agree
+and both be wrong.
 
 Use response `field_equals` to compare an entire normalized object or list with
 a parameter or earlier response. `field_not_equals` requires a present, valid

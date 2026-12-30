@@ -75,6 +75,16 @@ not by general-purpose completeness.
 
 ## Current priority
 
+The [execution evidence follow-up](tasks/evidence-review-followup.md)
+covers positive controls for object absence, local example evidence and
+behavior-preserving extraction of validation and collection helpers.
+Independent review and local acceptance passed. Submission is separate.
+
+The execution diagnostics, declared checks and export work below reached
+main in `cacfefd`. [Local Studio](tasks/studio-read-run-review.md)
+followed in `36eb132`. Their earlier acceptance notes describe the local
+gate at the time of review.
+
 [Explicit execution and report export](tasks/execution-report-export.md)
 was authorized on 2026-12-11. The CLI may now dispatch to a trusted host
 chosen by the operator on a run command. This revises the earlier

@@ -101,6 +101,68 @@ class BackgroundWebSocket:
         object.__setattr__(self, 'query_keys', tuple(keys))
 
 
+def _api_endpoints(values):
+    if type(values) not in {tuple, list} or not all(type(e) is ApiEndpoint for e in values):
+        raise ValueError('browser API endpoints must be explicit endpoint entries')
+    endpoints = tuple(values)
+    for index, a in enumerate(endpoints):
+        for b in endpoints[index + 1:]:
+            if (a.origin == b.origin and (_contains(a.path_prefix, b.path_prefix) or _contains(b.path_prefix, a.path_prefix))
+                    or _contains(a.logical_prefix, b.logical_prefix) or _contains(b.logical_prefix, a.logical_prefix)):
+                raise ValueError('browser API endpoint ownership overlaps')
+    return endpoints
+
+
+def _resource_routes(values, endpoints):
+    if type(values) not in {tuple, list} or not all(type(r) is ResourceRoute for r in values):
+        raise ValueError('browser resource routes must be explicit route entries')
+    routes = tuple(values)
+    for index, route in enumerate(routes):
+        for other in (*routes[index + 1:], *endpoints):
+            if (route.origin == other.origin and
+                    (_contains(route.path_prefix, other.path_prefix) or _contains(other.path_prefix, route.path_prefix))):
+                raise ValueError('browser resource route ownership overlaps')
+    return routes
+
+
+def _background_websockets(sockets):
+    if (type(sockets) not in {tuple, list} or len(sockets) > 16
+            or any(type(s) is not BackgroundWebSocket for s in sockets)
+            or len({s.path for s in sockets}) != len(sockets)):
+        raise ValueError('background WebSocket routes must have distinct exact paths')
+    return tuple(sockets)
+
+
+def _background_beacon_paths(paths):
+    if (type(paths) not in (tuple, list) or len(paths) > 16 or not all(_exact_path(p) for p in paths)
+            or len(set(paths)) != len(paths)):
+        raise ValueError('background beacon routes must have distinct exact paths')
+    return tuple(paths)
+
+
+def _origins(values):
+    if type(values) not in {tuple, list, set, frozenset}:
+        raise ValueError('browser origin list is invalid')
+    origins = tuple(canonical_origin(v, origin_only=True) for v in values)
+    if len(origins) != len(set(origins)):
+        raise ValueError('browser origin list contains duplicate origins')
+    return tuple(sorted(origins))
+
+
+def _credential_headers(values):
+    if not hasattr(values, 'items'):
+        raise ValueError('credential header policy must be a mapping')
+    headers = {}
+    for name, origins in values.items():
+        if (type(name) is not str or name != name.lower() or not re.fullmatch(r"[a-z0-9!#$%&'*+.^_`|~-]+", name)
+                or name in _CREDENTIALS or name.startswith('x-refract-')):
+            raise ValueError('additional credential header name is invalid')
+        if type(origins) not in {tuple, list, set, frozenset}:
+            raise ValueError('credential destinations must be an explicit origin list')
+        headers[name] = frozenset(canonical_origin(v, origin_only=True) for v in origins)
+    return MappingProxyType(headers)
+
+
 @dataclass(frozen=True, slots=True)
 class BrowserNetworkPolicy:
     api_endpoints: tuple[ApiEndpoint, ...] = ()
@@ -112,54 +174,14 @@ class BrowserNetworkPolicy:
     background_beacon_paths: tuple[str, ...] = ()
 
     def __post_init__(self):
-        if type(self.api_endpoints) not in {tuple, list} or not all(type(e) is ApiEndpoint for e in self.api_endpoints):
-            raise ValueError('browser API endpoints must be explicit endpoint entries')
-        endpoints = tuple(self.api_endpoints)
-        for index, a in enumerate(endpoints):
-            for b in endpoints[index + 1:]:
-                if (a.origin == b.origin and (_contains(a.path_prefix, b.path_prefix) or _contains(b.path_prefix, a.path_prefix))
-                        or _contains(a.logical_prefix, b.logical_prefix) or _contains(b.logical_prefix, a.logical_prefix)):
-                    raise ValueError('browser API endpoint ownership overlaps')
+        endpoints = _api_endpoints(self.api_endpoints)
         object.__setattr__(self, 'api_endpoints', endpoints)
-        if type(self.resource_routes) not in {tuple, list} or not all(type(r) is ResourceRoute for r in self.resource_routes):
-            raise ValueError('browser resource routes must be explicit route entries')
-        routes = tuple(self.resource_routes)
-        for index, route in enumerate(routes):
-            for other in (*routes[index + 1:], *endpoints):
-                if (route.origin == other.origin and
-                        (_contains(route.path_prefix, other.path_prefix) or _contains(other.path_prefix, route.path_prefix))):
-                    raise ValueError('browser resource route ownership overlaps')
-        object.__setattr__(self, 'resource_routes', routes)
-        sockets = self.background_websockets
-        if (type(sockets) not in {tuple, list} or len(sockets) > 16
-                or any(type(s) is not BackgroundWebSocket for s in sockets)
-                or len({s.path for s in sockets}) != len(sockets)):
-            raise ValueError('background WebSocket routes must have distinct exact paths')
-        object.__setattr__(self, 'background_websockets', tuple(sockets))
-        paths = self.background_beacon_paths
-        if (type(paths) not in (tuple, list) or len(paths) > 16 or not all(_exact_path(p) for p in paths)
-                or len(set(paths)) != len(paths)):
-            raise ValueError('background beacon routes must have distinct exact paths')
-        object.__setattr__(self, 'background_beacon_paths', tuple(paths))
+        object.__setattr__(self, 'resource_routes', _resource_routes(self.resource_routes, endpoints))
+        object.__setattr__(self, 'background_websockets', _background_websockets(self.background_websockets))
+        object.__setattr__(self, 'background_beacon_paths', _background_beacon_paths(self.background_beacon_paths))
         for name in ('resource_origins', 'credential_origins'):
-            values = getattr(self, name)
-            if type(values) not in {tuple, list, set, frozenset}:
-                raise ValueError('browser origin list is invalid')
-            origins = tuple(canonical_origin(v, origin_only=True) for v in values)
-            if len(origins) != len(set(origins)):
-                raise ValueError('browser origin list contains duplicate origins')
-            object.__setattr__(self, name, tuple(sorted(origins)))
-        if not hasattr(self.credential_headers, 'items'):
-            raise ValueError('credential header policy must be a mapping')
-        headers = {}
-        for name, origins in self.credential_headers.items():
-            if (type(name) is not str or name != name.lower() or not re.fullmatch(r"[a-z0-9!#$%&'*+.^_`|~-]+", name)
-                    or name in _CREDENTIALS or name.startswith('x-refract-')):
-                raise ValueError('additional credential header name is invalid')
-            if type(origins) not in {tuple, list, set, frozenset}:
-                raise ValueError('credential destinations must be an explicit origin list')
-            headers[name] = frozenset(canonical_origin(v, origin_only=True) for v in origins)
-        object.__setattr__(self, 'credential_headers', MappingProxyType(headers))
+            object.__setattr__(self, name, _origins(getattr(self, name)))
+        object.__setattr__(self, 'credential_headers', _credential_headers(self.credential_headers))
 
     def bind(self, base_url):
         base = canonical_origin(base_url)

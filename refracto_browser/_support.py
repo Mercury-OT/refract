@@ -368,6 +368,144 @@ class BrowserSupport:
             # Contexts without these actions retain their legacy policy.
             context.block_unassociated_mock = True
 
+    def _check_before_action(self, context, permit):
+        self._check(context)
+        if context.key_boundary is not None:
+            context.key_boundary.check()
+        if context.key_boundary is not None and permit.action not in {"press", "hover"}:
+            # Only after checking the protected idle gap may the next
+            # explicitly authorized action resume its existing semantics.
+            context.key_boundary.protected = False
+
+    def _open_page(self, context, url):
+        if context.navigation is not None:
+            context.navigation.opening = True
+        if context.native is not None:
+            context.native.reopening = context.page.url != "about:blank"
+        try:
+            context.page.goto(url, wait_until="domcontentloaded", timeout=self._remaining(context))
+        finally:
+            if context.native is not None:
+                context.native.reopening = False
+
+    def _arm_selector(self, context, permit, selector):
+        # Native CSS parsing excludes Playwright's additional selector engines.
+        context.page.wait_for_function("""selector => {
+        const visible = [...document.querySelectorAll(selector)].filter(element => {
+            const style = getComputedStyle(element);
+            const rect = element.getBoundingClientRect();
+            return style.visibility !== 'hidden' && style.visibility !== 'collapse' && rect.width > 0 && rect.height > 0;
+        });
+        return visible.length > 0;
+        }""", arg=selector, timeout=self._remaining(context))
+        locator = context.page.locator("css=:is(" + selector + "):visible")
+        if locator.count() != 1:
+            raise ActionFailure(Reason.TARGET_UNAVAILABLE)
+        context.page.evaluate("""arm => {
+        window.__refractBrowser.armed = arm;
+        window.__refractBrowser.event = null;
+        }""", {"action_id": permit.action_id, "selector": selector,
+            "type": "click" if permit.action == "click" else "input"})
+        return locator
+
+    def _pin_interaction(self, context, permit, selector, object_target):
+        # Press, hover and file guards survive through the final snapshot.
+        # An object pin is needed only through navigation and settlement.
+        guard = pinned = locator = None
+        if permit.action == "select_file":
+            context.selecting_file = True
+            guard = PinnedFileSelection(context.page, selector, permit.action_id,
+                                        lambda: self._remaining(context), self._file_config)
+        elif permit.action == "press":
+            if context.key_boundary is None:
+                context.key_boundary = KeyPressBoundary(context)
+            context.key_boundary.begin()
+            guard = PinnedKeyPress(context.page, selector, permit.action_id, key=permit.key)
+        elif permit.action == "hover":
+            if context.key_boundary is None:
+                context.key_boundary = KeyPressBoundary(context)
+            context.key_boundary.begin(kind="hover")
+            guard = PinnedHover(context.page, selector, permit.action_id,
+                                lambda: self._remaining(context))
+        elif object_target is not None:
+            if context.navigation is None:
+                context.navigation = NavigationCollector(self, context)
+            context.navigation.begin(permit)
+            pinned = PinnedObjectTarget(context.page, object_target, permit.object_id,
+                                        permit.action_id, lambda: self._remaining(context))
+            locator = pinned.control
+        else:
+            locator = self._arm_selector(context, permit, selector)
+        return guard, pinned, locator
+
+    def _deliver(self, context, permit, guard, pinned, locator):
+        try:
+            if permit.action == "select_file":
+                guard.select(permit.file)
+            elif permit.action == "press":
+                # page.keyboard has no locator focus or click behavior.
+                # The capture guard revalidates each actual trusted event.
+                context.page.keyboard.down(permit.key)
+                context.page.keyboard.up(permit.key)
+            elif permit.action == "hover":
+                context.page.mouse.move(**guard.position)
+            elif permit.action == "click":
+                locator.click(timeout=self._remaining(context))
+            else:
+                locator.fill(permit.value, timeout=self._remaining(context))
+            if pinned is not None:
+                context.navigation.check(wait=True)
+            self._settle(context, permit.action_id)
+            if pinned is not None:
+                return context.navigation.selection()
+        finally:
+            try:
+                # A rejected secondary target can leave the opener's
+                # renderer unresponsive. Owning-resource cleanup below
+                # must not wait for another evaluation in that renderer.
+                if guard is None and not context.errors:
+                    context.page.evaluate("""() => {
+                    window.__refractBrowser.armed = null;
+                    window.__refractBrowser.event = null;
+                    window.__refractBrowser.origin = null;
+                    }""")
+            finally:
+                if pinned is not None:
+                    pinned.close()
+
+    def _snapshot_window(self, context, permit, start):
+        _, _, mock_start = start
+        if context.native is not None:
+            context.native.collect(permit.action_id)
+        self._check(context)
+        rendered = self.snapshot(context)
+        # Snapshot and header reads pump browser events. Freeze a finite
+        # receipt boundary after the snapshot, then complete only its mock
+        # blocks; later arrivals remain queued for the next action.
+        traffic_end = len(context.traffic)
+        diagnostic_end = len(context.diagnostics)
+        mock_end = len(context.mock_recordings)
+        mock_recordings = list(context.mock_recordings[mock_start:mock_end])
+        if context.native is None:
+            self._collect_mock_headers(context, mock_recordings)
+        self._check(context)
+        self._remaining(context)
+        return rendered, (traffic_end, diagnostic_end, mock_end), mock_recordings
+
+    @staticmethod
+    def _action_traffic(context, permit, start, end):
+        traffic_start, diagnostic_start, _ = start
+        traffic_end, diagnostic_end, _ = end
+        current, diagnostics = [], list(context.diagnostics[diagnostic_start:diagnostic_end])
+        for traffic in context.traffic[traffic_start:traffic_end]:
+            if traffic.action_id == permit.action_id:
+                current.append(traffic)
+            else:
+                diagnostics.append(traffic.response)
+        if (permit.action in {"hover", "select_file"} or permit.action == "press" and permit.key == "Escape") and current:
+            raise ActionFailure(Reason.EVIDENCE_INVALID)
+        return current, diagnostics
+
     def perform(self, context, permit, *, url=None, selector=None, object_target=None):
         """Perform one authorized primitive, then collect bounded evidence."""
         context = self._context(context)
@@ -375,159 +513,37 @@ class BrowserSupport:
         if context.navigation is not None:
             context.navigation.opening = object_target is None
         context.deadline = time.monotonic() + self._timeout_ms / 1000
-        start, diagnostic_start, mock_start = context.traffic_cursor, context.diagnostic_cursor, context.mock_cursor
-        pressed = None
-        hovered = None
-        selected_file = None
+
+        start = context.traffic_cursor, context.diagnostic_cursor, context.mock_cursor
+        guard = None
         failure_phase = Reason.COLLECTION_FAILED
         try:
-            self._check(context)
-            if context.key_boundary is not None:
-                context.key_boundary.check()
-            if context.key_boundary is not None and permit.action not in {"press", "hover"}:
-                # Only after checking the protected idle gap may the next
-                # explicitly authorized action resume its existing semantics.
-                context.key_boundary.protected = False
+            self._check_before_action(context, permit)
             selection = None
-            key_press = None
-            hover = None
-            file_selection = None
             if permit.action == "open":
-                if context.navigation is not None:
-                    context.navigation.opening = True
-                if context.native is not None:
-                    context.native.reopening = context.page.url != "about:blank"
-                try:
-                    context.page.goto(url, wait_until="domcontentloaded", timeout=self._remaining(context))
-                finally:
-                    if context.native is not None:
-                        context.native.reopening = False
+                self._open_page(context, url)
+                self._settle(context, permit.action_id)
             else:
                 failure_phase = Reason.TARGET_UNAVAILABLE
-                pinned = None
-                if permit.action == "select_file":
-                    context.selecting_file = True
-                    selected_file = PinnedFileSelection(context.page, selector, permit.action_id,
-                                                       lambda: self._remaining(context), self._file_config)
-                elif permit.action == "press":
-                    if context.key_boundary is None:
-                        context.key_boundary = KeyPressBoundary(context)
-                    context.key_boundary.begin()
-                    pressed = PinnedKeyPress(context.page, selector, permit.action_id, key=permit.key)
-                elif permit.action == "hover":
-                    if context.key_boundary is None:
-                        context.key_boundary = KeyPressBoundary(context)
-                    context.key_boundary.begin(kind="hover")
-                    hovered = PinnedHover(context.page, selector, permit.action_id,
-                                          lambda: self._remaining(context))
-                elif object_target is not None:
-                    if context.navigation is None:
-                        context.navigation = NavigationCollector(self, context)
-                    context.navigation.begin(permit)
-                    pinned = PinnedObjectTarget(context.page, object_target, permit.object_id,
-                                                permit.action_id, lambda: self._remaining(context))
-                    locator = pinned.control
-                else:
-                    # Native CSS parsing excludes Playwright's additional selector engines.
-                    context.page.wait_for_function("""selector => {
-                    const visible = [...document.querySelectorAll(selector)].filter(element => {
-                        const style = getComputedStyle(element);
-                        const rect = element.getBoundingClientRect();
-                        return style.visibility !== 'hidden' && style.visibility !== 'collapse' && rect.width > 0 && rect.height > 0;
-                    });
-                    return visible.length > 0;
-                    }""", arg=selector, timeout=self._remaining(context))
-                    locator = context.page.locator("css=:is(" + selector + "):visible")
-                    if locator.count() != 1:
-                        raise ActionFailure(Reason.TARGET_UNAVAILABLE)
-                    context.page.evaluate("""arm => {
-                    window.__refractBrowser.armed = arm;
-                    window.__refractBrowser.event = null;
-                    }""", {"action_id": permit.action_id, "selector": selector,
-                        "type": "click" if permit.action == "click" else "input"})
-                try:
-                    failure_phase = Reason.COLLECTION_FAILED
-                    if permit.action == "select_file":
-                        selected_file.select(permit.file)
-                    elif permit.action == "press":
-                        # page.keyboard has no locator focus or click behavior.
-                        # The capture guard revalidates each actual trusted event.
-                        context.page.keyboard.down(permit.key)
-                        context.page.keyboard.up(permit.key)
-                    elif permit.action == "hover":
-                        context.page.mouse.move(**hovered.position)
-                    elif permit.action == "click":
-                        locator.click(timeout=self._remaining(context))
-                    else:
-                        locator.fill(permit.value, timeout=self._remaining(context))
-                    if pinned is not None:
-                        context.navigation.check(wait=True)
-                    self._settle(context, permit.action_id)
-                    if pinned is not None:
-                        selection = context.navigation.selection()
-                finally:
-                    try:
-                        # A rejected secondary target can leave the opener's
-                        # renderer unresponsive. Owning-resource cleanup below
-                        # must not wait for another evaluation in that renderer.
-                        if pressed is None and hovered is None and selected_file is None and not context.errors:
-                            context.page.evaluate("""() => {
-                            window.__refractBrowser.armed = null;
-                            window.__refractBrowser.event = null;
-                            window.__refractBrowser.origin = null;
-                            }""")
-                    finally:
-                        if pinned is not None:
-                            pinned.close()
-            if permit.action == "open":
-                self._settle(context, permit.action_id)
-            if context.native is not None:
-                context.native.collect(permit.action_id)
-            self._check(context)
-            rendered = self.snapshot(context)
-            # Snapshot and header reads pump browser events. Freeze a finite
-            # receipt boundary after the snapshot, then complete only its mock
-            # blocks; later arrivals remain queued for the next action.
-            traffic_end = len(context.traffic)
-            diagnostic_end = len(context.diagnostics)
-            mock_end = len(context.mock_recordings)
-            mock_recordings = list(context.mock_recordings[mock_start:mock_end])
-            if context.native is None:
-                self._collect_mock_headers(context, mock_recordings)
-            self._check(context)
-            self._remaining(context)
-            if pressed is not None:
+                guard, pinned, locator = self._pin_interaction(context, permit, selector, object_target)
+                failure_phase = Reason.COLLECTION_FAILED
+                selection = self._deliver(context, permit, guard, pinned, locator)
+            rendered, end, mock_recordings = self._snapshot_window(context, permit, start)
+            receipt = None
+            if guard is not None:
                 failure_phase = Reason.EVIDENCE_INVALID
                 # Snapshot/header reads can dispatch focus and navigation work.
                 # Keep the guard armed until this final observed receipt boundary.
-                key_press = pressed.receipt()
-                pressed.close()
-                pressed = None
-                context.key_boundary.check()
-                self._remaining(context)
-            if hovered is not None:
-                failure_phase = Reason.EVIDENCE_INVALID
-                hover = hovered.receipt()
-                hovered.close()
-                hovered = None
-                context.key_boundary.check()
-                self._remaining(context)
-            if selected_file is not None:
-                failure_phase = Reason.EVIDENCE_INVALID
-                file_selection = selected_file.receipt()
-                selected_file.close()
-                selected_file = None
-                context.selecting_file = False
-                self._check(context)
-                self._remaining(context)
-            current, diagnostics = [], list(context.diagnostics[diagnostic_start:diagnostic_end])
-            for traffic in context.traffic[start:traffic_end]:
-                if traffic.action_id == permit.action_id:
-                    current.append(traffic)
+                receipt = guard.receipt()
+                guard.close()
+                guard = None
+                if permit.action == "select_file":
+                    context.selecting_file = False
+                    self._check(context)
                 else:
-                    diagnostics.append(traffic.response)
-            if (permit.action in {"hover", "select_file"} or permit.action == "press" and permit.key == "Escape") and current:
-                raise ActionFailure(Reason.EVIDENCE_INVALID)
+                    context.key_boundary.check()
+                self._remaining(context)
+            current, diagnostics = self._action_traffic(context, permit, start, end)
             result = ports.UiActionResult(evidence=ports.UiActionEvidence(
                 execution_id=permit.execution_id, action_id=permit.action_id,
                 step_id=permit.step_id, mode=permit.mode, permit_token=permit.token,
@@ -538,34 +554,24 @@ class BrowserSupport:
                 mock_recordings=mock_recordings,
                 diagnostic_notes=list(context.native.notes) if context.native is not None else list(context.diagnostic_notes),
                 object_selection=selection,
-                key_press=key_press, hover=hover, file_selection=file_selection,
+                key_press=receipt if permit.action == "press" else None,
+                hover=receipt if permit.action == "hover" else None,
+                file_selection=receipt if permit.action == "select_file" else None,
             ))
             if context.navigation is not None:
                 context.navigation.end()
-            context.traffic_cursor = traffic_end
-            context.diagnostic_cursor = diagnostic_end
-            context.mock_cursor = mock_end
+            context.traffic_cursor, context.diagnostic_cursor, context.mock_cursor = end
             return result
         except Exception as error:
             self._fail(context, self._reason(context, error, failure_phase),
                        cleanup_failed=(safe_action_failure(error) or (None, False))[1])
         finally:
-            if selected_file is not None:
+            if guard is not None:
                 try:
-                    selected_file.close()
+                    guard.close()
                 except Exception:
                     pass
             context.selecting_file = False
-            if hovered is not None:
-                try:
-                    hovered.close()
-                except Exception:
-                    pass
-            if pressed is not None:
-                try:
-                    pressed.close()
-                except Exception:
-                    pass
             if context.navigation is not None:
                 context.navigation.opening = False
             context.deadline = None

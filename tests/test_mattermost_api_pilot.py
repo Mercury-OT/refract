@@ -256,6 +256,83 @@ def test_export_refuses_a_known_credential_reflected_in_a_business_body():
             client.assert_export_safe(client.events)
 
 
+def test_local_report_keeps_check_links_and_explicit_replay_data_only():
+    from examples.mattermost_api.run import serialize_report
+    from refracto.report import CheckResult, DeclaredCheck, DomainResult, RunReport, StepResult
+
+    marker = "unreviewed-data"
+    location = DeclaredCheck("read", "response", 0, "success")
+    check = CheckResult("response", "success", True, marker, "read", declarations=(location,))
+    step = StepResult("read", "PASSED", [check], detail=marker, declared_checks=(location,),
+                      resolved_bindings={"id": marker}, state_observations=[marker])
+    error = StepResult("next", "ERROR", detail=marker)
+    record = recording({"message": "raw-record"})
+    record.request_header_items = [("Authorization", marker)]
+    record.header_items = [("Set-Cookie", marker)]
+    domain = DomainResult("backend", [step, error], skipped=[marker], provider_recordings=[record])
+    report = RunReport("sample.read", [domain], run_unique_values={"backend": {"name": "run-input"}})
+    encoded = json.dumps(serialize_report(report))
+    assert marker not in encoded
+    result = json.loads(encoded)
+    assert result["run_unique_values"] == report.run_unique_values
+    backend, = result["domains"]
+    assert backend["provider_recordings"][0]["json"] == record.json
+    read, failed = backend["steps"]
+    assert read["declared_checks"] == read["checks"][0]["declarations"]
+    assert read["checks"][0]["ok"] is True
+    assert failed["status"] == "ERROR" and failed["reason"] == "execution_error"
+    assert "resolved_bindings" not in read and "detail" not in read
+
+
+def test_offline_contract_difference_retains_group_without_sensitive_detail(tmp_path):
+    from examples.mattermost_api.controls import evaluate
+    from refracto.declaration.loader import load_scenario
+
+    path = tmp_path / "case.yaml"
+    path.write_text("""schema_version: 1
+scenario: sample.read
+users: []
+steps:
+  - id: read
+    do: {request: {method: GET, path: [records]}}
+    expect: {response: [{check: field_equals, field: name, value: expected}]}
+""")
+    observation = recording({"name": "unexpected-value"})
+    observation.step_id, observation.template_path, observation.session_generation = "read", "records", 0
+    outcome = evaluate(load_scenario(path), [observation])
+    assert outcome["response_assertions_passed"] is False and outcome["contract_status"] == "FAILED"
+    step, = outcome["contract_steps"]
+    assert step["checks"][0]["ok"] is False
+    assert step["checks"][0]["declarations"][0]["step_id"] == "read"
+    assert "unexpected-value" not in json.dumps(outcome)
+    assert "detail" not in step["checks"][0]
+
+
+@pytest.mark.parametrize("stage", ["preflight", "execution"])
+def test_panel_omits_exception_class_and_message(tmp_path, monkeypatch, stage):
+    from types import SimpleNamespace
+    from examples.mattermost_api import run
+
+    def fail(*args, **kwargs):
+        raise type("SyntheticFaultMarker", (ValueError,), {})("synthetic-message")
+
+    credentials = tmp_path / "accounts.json"
+    credentials.write_text(json.dumps(accounts()))
+    monkeypatch.setattr(run, "CASES", ("case.yaml",))
+    monkeypatch.setattr(run, "source_manifest", lambda: {})
+    monkeypatch.setattr(run, "verify_inputs", lambda *_: {"case.yaml": "synthetic"})
+    monkeypatch.setattr(run, "run_scenario", fail)
+    ping = SimpleNamespace(status=200, headers=[("X-Version-Id", "11.7.15")])
+    monkeypatch.setattr(MattermostHttp, "exchange", fail if stage == "preflight" else lambda *_: ping)
+    folder, passed = run.run_panel(scenarios_dir=tmp_path, approval=None, accounts_file=credentials,
+        base_url="http://127.0.0.1:8065", output_dir=tmp_path, version="11.7.15", repetitions=1)
+    assert passed is False
+    filename = "environment-error.json" if stage == "preflight" else "case-rep-01/result.json"
+    data = (folder / filename).read_text()
+    assert json.loads(data)["status"] == "ERROR"
+    assert "SyntheticFaultMarker" not in data and "synthetic-message" not in data
+
+
 def test_input_inventory_rejects_missing_or_changed_frozen_approval(tmp_path):
     from examples.mattermost_api.run import APPROVED_INPUTS, verify_inputs
     approval = tmp_path / "approval.json"
@@ -310,3 +387,17 @@ def test_plain_comparator_source_change_keeps_error_evidence_and_fails_teardown(
     assert artifact["status"] == "ERROR"
     assert artifact["execution_error_type"] == "SourceChanged"
     assert (tmp_path / "result.sha256").is_file()
+
+
+@pytest.mark.parametrize("entry", ["test_s02_post_create_read", "test_s04_nonmember_post_rejected"])
+def test_plain_comparator_withholds_arbitrary_exception_categories(entry):
+    from types import SimpleNamespace
+    from examples.mattermost_api import plain_http
+
+    def unavailable():
+        raise type("UnreviewedName", (Exception,), {})("unreviewed text")
+
+    case = SimpleNamespace(prepare=unavailable)
+    with pytest.raises(Exception, match="unreviewed text"):
+        getattr(plain_http, entry)(case)
+    assert case.execution_error == "comparison_execution_error"

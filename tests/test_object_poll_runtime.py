@@ -12,7 +12,7 @@ from refracto.report import BLOCKED, DEGRADED, ERROR, FAILED, PASSED, ObjectPoll
 from refracto.runner import PollConfig, run_flow, run_scenario
 from tests.fakes import FakeApi, FakeNormalizer, FakeRecorder
 from tests.test_flow_runtime import flow_path, scenario as flow_scenario, request as flow_request
-from tests.test_object_absence_runtime import absent, facts, write
+from tests.test_object_absence_runtime import absent, facts, write, controlled_facts, control_step
 from tests.test_object_state_runtime import Probe, adapters, Clock, api_step, check, ui_step
 from tests.test_scenario_include import write_bundle
 from tests.test_object_state_declaration import document
@@ -50,19 +50,36 @@ def execute(tmp_path, probe, *, steps=None, projection="backend", clock=None,
 @pytest.mark.parametrize("projection", ["backend", "e2e"])
 @pytest.mark.parametrize("count", [1, 3])
 def test_success_repeats_only_fresh_read_not_action_or_recording(tmp_path, projection, count):
-    probe = Probe(lambda q: facts(q, count=int(len(probe.queries) < count)))
-    report, ad, clock = execute(tmp_path, probe, projection=projection)
-    sr = report.domains[0].steps[0]
+    probe = Probe(lambda q: controlled_facts(q) if q.fields else facts(q, count=int(len(probe.queries) <= count)))
+    report, ad, clock = execute(tmp_path, probe, projection=projection, steps=[api_step(), waiting()])
+    sr = report.domains[0].steps[1]
     assert report.status == sr.status == PASSED
-    assert len(ad.api.sent) == sr.attempts == len(report.domains[0].provider_recordings) == 1
-    assert len(probe.queries) == len(sr.state_observations) == count
-    assert len({q.observation_id for q in probe.queries}) == count
+    assert [s.method for s in ad.api.sent] == ["GET", "DELETE"]
+    assert sr.attempts == 1 and len(report.domains[0].provider_recordings) == 2
+    queries = probe.queries[1:]
+    assert len(queries) == len(sr.state_observations) == count
+    assert len({q.observation_id for q in queries}) == count
     assert len({(q.trace_id, q.step_id, q.user, q.session_generation, q.object, q.id, q.fields)
-                for q in probe.queries}) == 1
+                for q in queries}) == 1
     assert sr.object_poll == ObjectPollResult(2, 0.5, count, (count - 1) * 0.5, "matched")
-    record = report.domains[0].provider_recordings[0]
+    record = report.domains[0].provider_recordings[1]
     assert record.attempt_index == 0 and record.is_final
     assert len(sr.checks) == 2 and all(c.ok for c in sr.checks)
+
+
+@pytest.mark.parametrize("projection", ["backend", "e2e"])
+@pytest.mark.parametrize("prior_hits", [0, 1])
+def test_absence_only_poll_cannot_provide_its_own_control(tmp_path, projection, prior_hits):
+    probe = Probe(lambda q: facts(q, count=int(len(probe.queries) <= prior_hits)))
+    report, ad, clock = execute(tmp_path, probe, projection=projection, steps=[waiting(), api_step("later")])
+    first, later = report.domains[0].steps
+    assert first.status == ERROR and later.status == BLOCKED
+    assert first.detail == "Object absence requires a prior presence observation"
+    assert first.object_poll == ObjectPollResult(2, .5, prior_hits + 1, prior_hits * .5, "error")
+    assert len(first.state_observations) == len(probe.queries) == prior_hits + 1
+    assert first.state_observations[-1].objects == []
+    assert len(ad.api.sent) == 1 and clock.sleeps == [.5] * prior_hits
+    assert not any(c.point == "backend_state" for c in first.checks)
 
 
 @pytest.mark.parametrize("projection", ["backend", "e2e"])
@@ -82,13 +99,15 @@ def test_timeout_clamps_sleep_and_starts_no_read_at_deadline(tmp_path, projectio
 def test_matching_read_at_or_after_deadline_is_retained_but_cannot_pass(tmp_path, elapsed):
     clock = RecordingClock()
     def late(query):
+        if query.fields:
+            return controlled_facts(query)
         clock.time += elapsed
         return facts(query)
-    report, ad, _ = execute(tmp_path, Probe(late), clock=clock)
-    sr = report.domains[0].steps[0]
+    report, ad, _ = execute(tmp_path, Probe(late), steps=[api_step(), waiting()], clock=clock)
+    sr = report.domains[0].steps[1]
     assert report.status == sr.status == FAILED
     assert all(c.ok for c in sr.checks)  # snapshot truth does not erase deadline failure
-    assert len(sr.state_observations) == 1 and len(ad.api.sent) == 1
+    assert len(sr.state_observations) == 1 and [s.method for s in ad.api.sent] == ["GET", "DELETE"]
     assert sr.object_poll == ObjectPollResult(2, 0.5, 1, elapsed, "timeout")
     assert not clock.sleeps and "deadline" in sr.detail
 
@@ -99,9 +118,10 @@ def test_budget_starts_after_response_and_before_initial_query(tmp_path):
         def send(self, spec, credentials):
             clock.time += 10
             return super().send(spec, credentials)
-    report, _, _ = execute(tmp_path, Probe(facts), api=SlowApi(), clock=clock)
-    assert report.status == PASSED and report.domains[0].steps[0].object_poll.elapsed == 0
-    assert clock.time == 10
+    report, _, _ = execute(tmp_path, Probe(controlled_facts), steps=[api_step(), waiting()],
+                           api=SlowApi(), clock=clock)
+    assert report.status == PASSED and report.domains[0].steps[1].object_poll.elapsed == 0
+    assert clock.time == 20
 
 
 def test_already_expired_initial_window_makes_no_probe_call(tmp_path):
@@ -139,7 +159,7 @@ def test_all_conditions_require_one_fresh_snapshot_not_accumulated_matches(tmp_p
 
 def test_absence_and_field_equality_cannot_accumulate_across_snapshots(tmp_path):
     def observe(q):
-        return facts(q, objects=[] if len(probe.queries) % 2 else
+        return facts(q, objects=[] if len(probe.queries) % 2 == 0 else
                      [ports.ObservedObject(q.id, {"name": "A"})])
     probe = Probe(observe)
     report, _, _ = execute(tmp_path, probe, steps=[waiting(checks=[absent(), check("name", "A")])])
@@ -214,8 +234,9 @@ def test_timeout_uses_existing_continue_or_stop_policy(tmp_path, on_failure):
 @pytest.mark.parametrize("projection", ["backend", "e2e"])
 def test_eventual_object_match_cannot_erase_failed_response(tmp_path, projection):
     api = FakeApi({("DELETE", "records"): {"status": 500, "json": {"success": False}}})
-    report, _, _ = execute(tmp_path, Probe(facts), api=api, projection=projection)
-    sr = report.domains[0].steps[0]
+    report, _, _ = execute(tmp_path, Probe(controlled_facts), api=api, projection=projection,
+                           steps=[api_step(), waiting()])
+    sr = report.domains[0].steps[1]
     assert sr.status == report.status == FAILED and sr.object_poll.outcome == "matched"
     assert any(not c.ok and c.point == "response" for c in sr.checks)
 
@@ -287,11 +308,12 @@ def test_frontend_does_not_query_or_claim_object_poll(tmp_path):
 
 
 def test_contract_reuses_single_response_and_never_claims_object_poll(tmp_path):
-    path = write(tmp_path, [waiting()])
-    probe, clock = Probe(facts), RecordingClock()
+    path = write(tmp_path, [api_step(), waiting()])
+    probe, clock = Probe(controlled_facts), RecordingClock()
     report = run_scenario(path, adapters(probe), projections=("backend", "contract"),
                          poll_config=PollConfig(2, .5), now=clock.now, sleep=clock.sleep)
-    assert report.status == PASSED and len(probe.queries) == 1
+    assert report.status == PASSED and len(probe.queries) == 2
+    assert [q.step_id for q in probe.queries] == ["read", "remove"]
     contract_result = report.domains[1]
     assert any("object_poll" in reason for reason in contract_result.not_checked)
     assert all(step.object_poll is None and not step.state_observations for step in contract_result.steps)
@@ -301,15 +323,15 @@ def test_one_level_include_executes_named_leaf_once(tmp_path):
     child_raw = waiting(checks=[absent(identity={"from_parameter": "record_id"})])
     child = document(child_raw)
     child["scenario"] = "shared.wait"
-    root = document({"id": "included", "do": {"include": "shared.wait"}})
+    root = document(control_step(), {"id": "included", "do": {"include": "shared.wait"}})
     path, _ = write_bundle(tmp_path, root, child)
-    probe, clock = Probe(facts), RecordingClock()
+    probe, clock = Probe(controlled_facts), RecordingClock()
     ad = adapters(probe)
     report = run_scenario(path, ad, projections=("backend",),
         poll_config=PollConfig(2, .5), now=clock.now, sleep=clock.sleep)
-    assert report.status == PASSED and len(ad.api.sent) == 1
-    assert probe.queries[0].step_id == "included/remove"
-    assert report.domains[0].steps[0].object_poll.outcome == "matched"
+    assert report.status == PASSED and [s.method for s in ad.api.sent] == ["GET", "DELETE"]
+    assert [q.step_id for q in probe.queries] == ["verify", "included/remove"]
+    assert report.domains[0].steps[1].object_poll.outcome == "matched"
 
 
 def test_flow_does_not_publish_writes_after_object_timeout(tmp_path):
